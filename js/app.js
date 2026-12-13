@@ -552,11 +552,12 @@ async function reader(id, n) {
   const glossWait = new Map(), glossStart = new Map();
   let glossBusy = false, alive = true; const glossErr = new Map();
   const hasWords = (i) => !!(s.pages[i] && Array.isArray(s.pages[i].words) && s.pages[i].words.length);
-  async function glossFor(i) {
+  const waitTill = new Map();
+  async function glossFor(i, priority) {
     if (hasWords(i)) return s.pages[i].words;
     if (glossWait.has(i)) return glossWait.get(i);
     glossStart.set(i, Date.now());
-    const pr = readText(s.pages[i].paragraphs, b.title).then(async (res) => {
+    const pr = readText(s.pages[i].paragraphs, b.title, { priority: !!priority, onWait: (sec) => { waitTill.set(i, Date.now() + sec * 1000); if (i === pos) markReady(); } }).then(async (res) => {
       const fresh = (await db.get('slices', s.id)) || s;
       const pages = fresh.pages.slice();
       pages[i] = Object.assign({}, pages[i], { words: (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase) });
@@ -606,21 +607,35 @@ async function reader(id, n) {
     } else el.innerHTML = '';
   }
   sync.onState(() => { if (alive) syncBar(); });
+  // background: while you read, every page of this slice gets ready — words first (nearest pages first), then translations
+  let pfRunning = false;
+  const trErr = new Set();
+  const fatal = (e) => e && (e.kind === 'key' || e.kind === 'daily');
+  const order = () => { const n = s.pages.length, out = []; for (let k = pos; k < n; k++) out.push(k); for (let k = 0; k < pos; k++) out.push(k); return out; };
+  // the page on screen never waits behind the others
+  function current() {
+    if (hasWords(pos) || glossWait.has(pos) || needPull()) return;
+    glossFor(pos, true).then(() => { glossErr.delete(pos); markReady(); }, (e) => { glossErr.set(pos, e); markReady(); });
+    markReady();
+  }
   async function prefetch() {
     if (needPull()) { syncBar(); markReady(); return; }
-    if (glossBusy) return; glossBusy = true;
+    current();
+    if (pfRunning) return; pfRunning = true;
     try {
-      // words first (what taps need), then translations, current page and the next one
-      for (const i of [pos, pos + 1]) {
-        if (!alive || i >= s.pages.length || hasWords(i)) continue;
-        try { await glossFor(i); glossErr.delete(i); } catch (e) { glossErr.set(i, e); if (i === pos) markReady(); if (e.kind === 'key' || e.kind === 'daily') return; }
-        if (i === pos) markReady();
+      while (alive) {
+        const ord = order();
+        let i = ord.find((k) => !hasWords(k) && !glossErr.has(k));
+        if (i !== undefined) {
+          try { await glossFor(i, i === pos); glossErr.delete(i); } catch (e) { glossErr.set(i, e); if (i === pos) markReady(); if (fatal(e)) return; }
+          if (i === pos) markReady();
+          continue;
+        }
+        i = ord.find((k) => !hasTr(k) && !trErr.has(k));
+        if (i !== undefined) { try { await trFor(i); } catch (e) { trErr.add(i); if (fatal(e)) return; } continue; }
+        break;
       }
-      for (const i of [pos, pos + 1]) {
-        if (!alive || i >= s.pages.length || hasTr(i)) continue;
-        try { await trFor(i); } catch (e) { if (e.kind === 'key' || e.kind === 'daily') return; }
-      }
-    } finally { glossBusy = false; }
+    } finally { pfRunning = false; }
   }
   function markReady() {
     const d = $('#gstate'); if (!d) return;
@@ -629,7 +644,8 @@ async function reader(id, n) {
     d.hidden = hasWords(pos);
     d.className = 'rstate' + (err ? ' err' : '');
     const t0 = glossStart.get(pos);
-    d.innerHTML = err ? 'разбор не готов' : `<i class="dot-spin" aria-hidden="true"></i>готовим разбор · ${activeName()}${t0 ? ' · ' + Math.round((Date.now() - t0) / 1000) + ' с' : ''}`;
+    const wt = Math.round(((waitTill.get(pos) || 0) - Date.now()) / 1000);
+    d.innerHTML = err ? 'разбор не готов' : wt > 0 ? `<i class="dot-spin" aria-hidden="true"></i>лимит ${activeName()} в минуту · ждём ${wt} с` : `<i class="dot-spin" aria-hidden="true"></i>готовим разбор · ${activeName()}${t0 ? ' · ' + Math.round((Date.now() - t0) / 1000) + ' с' : ''}`;
   }
   const tick = setInterval(() => { if (!alive) return clearInterval(tick); if (glossWait.has(pos)) markReady(); }, 1000);
   function fromGloss(si, ti) {
@@ -653,11 +669,12 @@ async function reader(id, n) {
   async function turn(d) {
     pos = Math.max(0, Math.min(s.pages.length - 1, pos + d));
     closeSheet(); drawPage(); markReady(); prefetch();
-    s = await db.put('slices', Object.assign({}, s, { pos }));
+    const fresh = (await db.get('slices', s.id)) || s;
+    s = await db.put('slices', Object.assign({}, fresh, { pos }));
   }
   async function finish() {
     await markRead(pos);
-    if (s.status !== 'read') { s = await db.put('slices', Object.assign({}, s, { status: 'read', readAt: Date.now(), pos })); toast(`${unit(b, n, true)} — съеден!`); }
+    if (s.status !== 'read') { const fresh = (await db.get('slices', s.id)) || s; s = await db.put('slices', Object.assign({}, fresh, { status: 'read', readAt: Date.now(), pos })); toast(`${unit(b, n, true)} — съеден!`); }
     go('#/book/' + id);
   }
   function highlight(si, hits) {
