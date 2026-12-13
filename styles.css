@@ -325,3 +325,20 @@ h2 { font: 400 22px/1.2 var(--display); margin: 0; }
 .coach { position: relative; background: var(--choc); color: var(--cream); border-radius: 16px; padding: 12px 14px; display: flex; gap: 12px; align-items: center; font-size: 14px; line-height: 1.4; }
 .coach::before { content: ''; position: absolute; top: -8px; right: 20px; border: 8px solid transparent; border-top: 0; border-bottom-color: var(--choc); }
 .coach .btn { flex: none; min-height: 40px; padding: 0 14px; background: var(--cream); color: var(--choc); border: 0; }
+
+/* page not recognised yet: read from the photo */
+.ocr-wait { display: flex; flex-direction: column; gap: 12px; height: 100%; }
+.ocr-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: 600 14px var(--ui); color: var(--rasp-deep); background: var(--rasp-soft); border-radius: 14px; padding: 10px 12px; }
+.ocr-note .btn { min-height: 36px; padding: 0 12px; }
+#pphoto { width: 100%; border-radius: 12px; object-fit: contain; min-height: 0; flex: 1; background: #fff; }
+.pagebox .page:has(.ocr-wait) { column-width: auto; columns: auto; }
+.skel { display: flex; flex-direction: column; gap: 14px; padding-top: 6px; }
+.skel i { display: block; height: 14px; border-radius: 7px; background: linear-gradient(90deg, #F6E3DA 25%, #FBEFE9 50%, #F6E3DA 75%); background-size: 200% 100%; animation: skel 1.4s linear infinite; }
+.skel i:nth-child(4n) { width: 62%; } .skel i:nth-child(3n) { width: 88%; }
+@keyframes skel { to { background-position: -200% 0; } }
+.dots i.wait { opacity: .35; }
+
+#errbar { flex: none; }
+#errbar .syncbar { margin: 0 16px 8px; }
+@media (min-width: 700px) { #errbar .syncbar { margin: 0 56px 8px; } }
+.rstate { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

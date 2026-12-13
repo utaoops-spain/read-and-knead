@@ -1,7 +1,7 @@
 // Local storage in the browser (IndexedDB). Records carry updatedAt so two devices can be merged through Google Drive.
 // Deleted records stay as small tombstones ({id, deleted: true}) so a deletion also reaches the other device.
 const DB_NAME = 'readknead';
-const VERSION = 1;
+const VERSION = 2;
 export const SYNCED = ['books', 'slices', 'words'];
 let dbp;
 const listeners = new Set();
@@ -16,6 +16,8 @@ function open() {
       if (!d.objectStoreNames.contains('slices')) d.createObjectStore('slices', { keyPath: 'id' }).createIndex('bookId', 'bookId');
       if (!d.objectStoreNames.contains('words')) d.createObjectStore('words', { keyPath: 'id' }).createIndex('bookId', 'bookId');
       if (!d.objectStoreNames.contains('cache')) d.createObjectStore('cache', { keyPath: 'key' });
+      // page photos (not in the sync snapshot — they go to Drive as separate files)
+      if (!d.objectStoreNames.contains('photos')) d.createObjectStore('photos', { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);

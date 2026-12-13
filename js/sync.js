@@ -93,6 +93,7 @@ export async function syncNow() {
     await upload(await db.snapshot());
     state.lastSync = Date.now(); state.pulled = true; save();
     set({ status: 'ok' });
+    setTimeout(() => pushPhotos(), 0);
     return changed;
   } catch (e) {
     if (wasDirty) state.dirty = true; save();
@@ -131,3 +132,34 @@ export function flush() {
   clearTimeout(timer); syncNow();
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+
+// Page photos: each is its own file in the app's hidden Drive folder, so they survive and reach the other device.
+export async function uploadPhoto(blob, name) {
+  if (!hasToken()) return null;
+  const boundary = 'mhph' + Math.random().toString(36).slice(2);
+  const meta = JSON.stringify({ name, parents: ['appDataFolder'], mimeType: 'image/jpeg' });
+  const body = new Blob([`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: image/jpeg\r\n\r\n`, blob, `\r\n--${boundary}--`]);
+  const r = await (await api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body })).json();
+  return r.id || null;
+}
+export async function downloadPhoto(driveId) {
+  if (!hasToken() || !driveId) return null;
+  return (await api(`https://www.googleapis.com/drive/v3/files/${driveId}?alt=media`)).blob();
+}
+// send photos that are only on this device yet
+let photoBusy = false;
+export async function pushPhotos() {
+  if (photoBusy || !state.enabled || !hasToken()) return;
+  photoBusy = true;
+  try {
+    for (const ph of await db.all('photos')) {
+      if (ph.driveId || !ph.blob) continue;
+      const driveId = await uploadPhoto(ph.blob, ph.id.replace(/[^\w-]/g, '_') + '.jpg');
+      if (!driveId) break;
+      await db.put('photos', Object.assign({}, ph, { driveId }));
+      // remember the Drive copy in the page too, so the other device can fetch it
+      const sl = await db.get('slices', ph.sliceId);
+      if (sl && sl.pages) { const pages = sl.pages.map((p) => (p.photo === ph.id ? Object.assign({}, p, { photoDrive: driveId }) : p)); await db.put('slices', Object.assign({}, sl, { pages })); }
+    }
+  } catch {} finally { photoBusy = false; }
+}

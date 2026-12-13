@@ -1,6 +1,6 @@
 import { db, uid } from './db.js';
-import { lookup } from './dict.js';
-import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, translatePage, explain, translateSentence, GeminiError } from './gemini.js';
+import { lookup, DICT } from './dict.js';
+import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, ocrPage, shrink, explain, translateSentence, GeminiError } from './gemini.js';
 import * as sync from './sync.js';
 import { wordText, setText, wordCard, setCard, shareImage, shareText } from './share.js';
 import { cakeSVG, layersSVG, boxSVG, candySVG } from './art.js';
@@ -389,23 +389,35 @@ async function upload(id, n) {
         ${existing && existing.skipped ? `<div class="card stack"><b>${unit(b, n, true)} отмечен прочитанным</b><span class="muted small">Ты пропустила его или прочитала без приложения. Можно снять отметку или всё-таки сфотографировать страницы.</span><button class="btn ghost block" id="unmark">Снять отметку</button></div>` : ''}
         <p style="margin:0">Сфотографируй ${isAdvent(b) ? `страницы главы дня ${n}` : `страницы ${range(b, n).from}–${range(b, n).to}`} по порядку — по одной странице на фото, ровно и при хорошем свете.</p>
         ${total ? `<div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:2px 10px"><b>Страницы</b><span class="small muted">${total} фото · нажми, чтобы переставить</span></div>
-        <div class="thumbs">${job.files.map((f, i) => `<button class="thumb" data-i="${i}" aria-pressed="${job.sel === i}" aria-label="Фото ${i + 1}"><img src="${f.url}" alt=""><span class="num">${i + 1}</span>${job.pages[i] ? `<span class="ok">${I.check.replace('<svg', '<svg width="12" height="12" style="color:#fff"')}</span>` : ''}</button>`).join('')}</div>
+        <div class="thumbs">${job.files.map((f, i) => `<button class="thumb" data-i="${i}" aria-pressed="${job.sel === i}" aria-label="Фото ${i + 1}"><img src="${f.url}" alt=""><span class="num">${i + 1}</span>${f.done ? `<span class="ok">${I.check.replace('<svg', '<svg width="12" height="12" style="color:#fff"')}</span>` : ''}</button>`).join('')}</div>
         ${job.sel >= 0 && !job.running ? `<div class="thumb-tools"><button class="btn ghost" id="ml" aria-label="Переставить раньше">${I.left}Раньше</button><button class="btn ghost" id="mr" aria-label="Переставить позже">Позже${I.right}</button><button class="btn ghost" id="rm">${I.trash}Убрать</button></div>` : ''}` : ''}
         ${job.running ? '' : `<div class="grid2">
           <label class="btn ghost">${I.camera}Снять<input type="file" accept="image/*" capture="environment" class="sr" id="cam"></label>
           <label class="btn ghost">${I.gallery}Из галереи<input type="file" accept="image/*" multiple class="sr" id="gal"></label>
         </div>`}
         ${total ? `<section class="oven" aria-live="polite">
-          ${layersSVG(total, ready)}
-          <div class="row" style="justify-content:space-between"><b>${job.running ? 'Собираем наполеон' : ready === total ? 'Наполеон готов' : 'Каждая страница — один слой'}</b><span style="color:var(--gold);font-weight:700;white-space:nowrap">${ready} из ${total}</span></div>
-          <div class="bar"><i style="width:${total ? Math.round(ready / total * 100) : 0}%"></i></div>
-          <div class="small muted">${job.wait ? `Лимит ${aiName()}: ждём ${job.wait} сек…` : job.running ? `${activeName()} читает ${job.batch} · ${Math.round((Date.now() - job.started) / 1000)} сек. Не закрывай страницу.` : ready === total ? 'Можно читать.' : 'Нажми «Распознать», когда все страницы на месте.'}</div>
+          ${layersSVG(total, job.files.filter((f) => f.done).length)}
+          <div class="row" style="justify-content:space-between"><b>Собираем наполеон</b><span style="color:var(--gold);font-weight:700;white-space:nowrap">${job.files.filter((f) => f.done).length} из ${total}</span></div>
+          <div class="bar"><i style="width:${Math.round(job.files.filter((f) => f.done).length / total * 100)}%"></i></div>
+          <div class="small muted">${job.files[0] && job.files[0].ready ? 'Первая страница готова — можно читать. Остальные доготовятся, пока ты читаешь.' : job.files[0] && job.files[0].err ? 'Не получилось подготовить первую страницу: ' + esc(errMsg(job.files[0].err)) : job.files[0] && job.files[0].done ? 'Текст первой страницы есть, разбираем слова…' : 'Распознаём текст…'} Распознано ${job.files.filter((f) => f.done).length} из ${total}, разобрано ${job.files.filter((f) => f.ready).length}.</div>
         </section>` : ''}
         ${job.error ? `<div class="err">${esc(job.error)}</div>` : ''}
         ${!total && !(existing && existing.skipped) ? `<button class="btn ghost block" id="mark">${I.check}Уже прочитано — отметить</button>` : ''}
-        ${!total ? '' : ready === total ? `<button class="btn block big" id="read">Читать кусочек</button>` : `<button class="btn block big" id="go" ${job.running ? 'disabled' : ''}>${job.running ? 'Распознаём…' : ready ? 'Распознать оставшиеся' : `Распознать ${total} ${plural(total, 'страницу', 'страницы', 'страниц')}`}</button>`}
+        ${!total ? '' : `<button class="btn block big" id="go" ${job.running || !(job.files[0].ready || job.files[0].err) ? 'disabled' : ''}>${job.running ? 'Открываем…' : job.files[0].ready || job.files[0].err ? 'Читать' : 'Готовим первую страницу…'}</button>`}
       </main></div>`;
-    const add = (fl) => { for (const f of fl) job.files.push({ file: f, url: URL.createObjectURL(f) }); job.pages.length = job.files.length; job.error = ''; draw(); };
+    const add = (fl) => {
+      const wasEmpty = !job.files.length;
+      for (const f of fl) {
+        const item = { file: f, url: URL.createObjectURL(f), pid: `${id}:${n}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, done: false };
+        job.files.push(item);
+        // save and start recognising right away, a few at a time
+        item.saved = shrink(f).then((blob) => db.put('photos', { id: item.pid, sliceId: `${id}:${n}`, blob })).then(() => {
+          preparePhoto(item, b.title, wasEmpty && job.files[0] === item).then(live, (e) => { item.err = e; live(); });
+          setTimeout(live, 50);
+        });
+      }
+      job.pages.length = job.files.length; job.error = ''; draw();
+    };
     const cam = $('#cam'), gal = $('#gal');
     if (cam) cam.addEventListener('change', (e) => add(e.target.files));
     if (gal) gal.addEventListener('change', (e) => add(e.target.files));
@@ -420,30 +432,78 @@ async function upload(id, n) {
     if ($('#go')) $('#go').addEventListener('click', run);
   };
   const live = () => { if (location.hash === `#/upload/${id}/${n}`) draw(); };
+  // keep the photos (on the device, and in Google Drive when signed in) and open the slice right away;
+  // the reader recognises and explains the pages one by one while you read
   async function run() {
     job.running = true; job.error = ''; job.sel = -1; live();
     try {
-      const todo = job.files.map((_, i) => i).filter((i) => !job.pages[i]);
-      const tick = setInterval(live, 1000);
-      try {
-      // one request per photo: text + paragraph translations + every word, stored for offline taps
-      for (const i of todo) {
-        job.started = Date.now(); job.batch = `фото ${i + 1}`; live();
-        const part = await fileToPart(job.files[i].file);
-        const pg = (await readPage(part, b.title, { onWait: (s) => { job.wait = s; live(); } })) || {};
-        job.wait = 0;
-        job.pages[i] = { number: pg.number ?? null, paragraphs: (pg.paragraphs || []).map((x) => String(x).trim()).filter(Boolean), tr: Array.isArray(pg.tr) ? pg.tr : [], words: (Array.isArray(pg.words) ? pg.words : []).filter((x) => x && x.phrase) };
-        live();
+      const sid = `${id}:${n}`, pages = [];
+      for (const f of job.files) {
+        await f.saved;
+        const ph = await db.get('photos', f.pid);
+        const o = ph && ph.ocr;
+        pages.push({ photo: f.pid, number: o ? o.number ?? null : null, paragraphs: o ? o.paragraphs : [], empty: !!(o && !o.paragraphs.length), words: (ph && ph.words) || [], tr: [] });
       }
-      } finally { clearInterval(tick); }
-      const pages = job.pages.filter((p) => p && p.paragraphs.length);
-      if (!pages.length) throw new Error('На фото не нашлось текста. Попробуй переснять страницы.');
-      await db.put('slices', { id: `${id}:${n}`, bookId: id, n, status: 'ready', pages, pos: 0, createdAt: Date.now() });
-      toast('Кусочек готов!');
-    } catch (e) { job.error = errMsg(e); job.wait = 0; }
-    job.running = false; live();
+      await db.put('slices', { id: sid, bookId: id, n, status: 'ready', pages, pos: 0, createdAt: Date.now() });
+      job.files.forEach((f) => URL.revokeObjectURL(f.url));
+      pending.delete(key);
+      sync.pushPhotos();
+      go(`#/read/${id}/${n}`);
+    } catch (e) { job.error = errMsg(e); job.running = false; live(); }
   }
   draw();
+}
+
+/* recognition of page photos: shared by the upload screen and the reader */
+const ocrJobs = new Map(), ocrQueue = [];
+let ocrActive = 0;
+const OCR_PARALLEL = 3;
+function ocrNext() { while (ocrActive < OCR_PARALLEL && ocrQueue.length) ocrQueue.shift()(); }
+function ocrPhoto(photoId, title, opts = {}) {
+  if (ocrJobs.has(photoId)) { if (opts.priority) ocrJobs.get(photoId).bump(); return ocrJobs.get(photoId); }
+  let bump = () => {};
+  const p = new Promise((resolve, reject) => {
+    const run = async () => {
+      ocrActive++;
+      try {
+        const ph = await db.get('photos', photoId);
+        if (ph && ph.ocr) return resolve(ph.ocr);
+        if (!ph || !ph.blob) throw new GeminiError('Фото не найдено на устройстве.', 'photo');
+        const res = await ocrPage(await fileToPart(ph.blob, 1400), title, { priority: true, onWait: opts.onWait });
+        const cur = (await db.get('photos', photoId)) || ph;
+        await db.put('photos', Object.assign({}, cur, { ocr: res }));
+        resolve(res);
+      } catch (e) { reject(e); } finally { ocrActive--; ocrNext(); }
+    };
+    bump = () => { const k = ocrQueue.indexOf(run); if (k > 0) { ocrQueue.splice(k, 1); ocrQueue.unshift(run); } };
+    if (opts.priority) ocrQueue.unshift(run); else ocrQueue.push(run);
+    ocrNext();
+  });
+  p.bump = () => bump();
+  ocrJobs.set(photoId, p);
+  p.catch(() => ocrJobs.delete(photoId));
+  return p;
+}
+
+const wordJobs = new Map();
+function wordsPhoto(photoId, title, paragraphs, opts = {}) {
+  if (wordJobs.has(photoId)) return wordJobs.get(photoId);
+  const p = (async () => {
+    const ph = await db.get('photos', photoId);
+    if (ph && ph.words) return ph.words;
+    const res = await readText(paragraphs, title, { priority: !!opts.priority, onWait: opts.onWait });
+    const words = (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase);
+    const cur = await db.get('photos', photoId);
+    if (cur) await db.put('photos', Object.assign({}, cur, { words }));
+    return words;
+  })();
+  wordJobs.set(photoId, p);
+  p.catch(() => wordJobs.delete(photoId));
+  return p;
+}
+// photo → text → words, in a row (upload screen)
+function preparePhoto(item, title, first) {
+  return ocrPhoto(item.pid, title, { priority: first }).then((o) => { item.done = true; return o.paragraphs.length ? wordsPhoto(item.pid, title, o.paragraphs, { priority: first }) : []; }).then(() => { item.ready = true; });
 }
 
 /* reader */
@@ -475,6 +535,7 @@ async function reader(id, n) {
         <div class="dots rdots" id="dots" aria-hidden="true"></div>
       </header>
       <div id="syncbar"></div>
+      <div id="errbar"></div>
       <div class="pagebox" id="pbox"><article class="page" id="page" lang="en" style="--fs:${fs}px"></article></div>
       <div class="pager" id="pager"></div>
     </div>
@@ -524,9 +585,21 @@ async function reader(id, n) {
     if (d > 0 && pos === s.pages.length - 1) return;
     startAtEnd = d < 0 && paged(); scr = 0; turn(d); if (!paged()) scrollTo(0, 0);
   }
+  let photoUrl = null;
+  // progress dots: read / current / ahead; pages not prepared yet are faded
+  function drawDots() { const el = $('#dots'); if (el) el.innerHTML = s.pages.map((_, i) => `<i class="${i < pos ? 'on' : i === pos ? 'cur' : ''}${hasWords(i) ? '' : ' wait'}"></i>`).join(''); }
   function drawPage() {
     const page = s.pages[pos], seen = seenSet();
     sentences = [];
+    if (photoUrl) { URL.revokeObjectURL(photoUrl); photoUrl = null; }
+    if (!(page.paragraphs && page.paragraphs.length)) {
+      const err = ocrErr.get(pos);
+      $('#page').innerHTML = `<div class="ocr-wait">${page.empty ? '<div class="ocr-note">На этой странице не нашлось текста.</div>' : err ? `<div class="ocr-note">Не получилось распознать: ${esc(errMsg(err))} <button class="btn ghost" id="ocrre">Ещё раз</button></div>` : '<div class="ocr-note"><i class="dot-spin" aria-hidden="true"></i>Распознаём страницу — обычно несколько секунд</div><div class="skel" aria-hidden="true">' + '<i></i>'.repeat(12) + '</div>'}</div>`;
+      const re = $('#ocrre'); if (re) re.addEventListener('click', () => { ocrErr.delete(pos); drawPage(); prefetch(); });
+      drawDots();
+      layout();
+      return;
+    }
     let html = `<div class="pno">${page.number ? 'стр. ' + page.number : r.from ? 'стр. ' + (r.from + pos) : ''}</div>`;
     page.paragraphs.forEach((para, pi) => {
       html += '<p>';
@@ -542,7 +615,7 @@ async function reader(id, n) {
     });
     $('#page').innerHTML = html;
     $('#ptitle').textContent = `${unit(b, n, true)} · стр. ${pos + 1} из ${s.pages.length}`;
-    $('#dots').innerHTML = s.pages.map((_, i) => `<i class="${i < pos ? 'on' : i === pos ? 'cur' : ''}"></i>`).join('');
+    drawDots();
     layout();
     if (active) highlight(active.si, active.hits);
   }
@@ -551,16 +624,63 @@ async function reader(id, n) {
   const wordsOf = (t) => (String(t || '').toLowerCase().match(/[\p{L}\p{M}]+(?:['’][\p{L}\p{M}]+)*/gu) || []);
   const glossWait = new Map(), glossStart = new Map();
   let glossBusy = false, alive = true; const glossErr = new Map();
-  const hasWords = (i) => !!(s.pages[i] && Array.isArray(s.pages[i].words) && s.pages[i].words.length);
+  const hasWords = (i) => !!(s.pages[i] && ((Array.isArray(s.pages[i].words) && s.pages[i].words.length) || s.pages[i].empty));
+  const needsOcr = (i) => { const p = s.pages[i]; return !!(p && !(p.paragraphs && p.paragraphs.length) && !p.empty && (p.photo || p.photoDrive)); };
+  // the photo of a page: from this device, or from Google Drive
+  async function photoBlob(i) {
+    const p = s.pages[i];
+    const ph = p.photo ? await db.get('photos', p.photo) : null;
+    if (ph && ph.blob) return ph.blob;
+    if (p.photoDrive) {
+      const blob = await sync.downloadPhoto(p.photoDrive);
+      if (blob) { await db.put('photos', { id: p.photo || 'd:' + p.photoDrive, sliceId: s.id, blob, driveId: p.photoDrive }); return blob; }
+    }
+    return null;
+  }
+  const ocrWait = new Map(), ocrErr = new Map(), tries = new Map();
+  function ocrFor(i, priority) {
+    if (!needsOcr(i)) return Promise.resolve();
+    if (ocrWait.has(i)) return ocrWait.get(i);
+    glossStart.set(i, Date.now());
+    const pr = (async () => {
+      const p = s.pages[i];
+      if (!p.photo || !(await db.get('photos', p.photo))) { const blob = await photoBlob(i); if (!blob) throw new GeminiError(sync.state.enabled ? 'Фото этой страницы лежит в Google Drive — войди в Google, чтобы его загрузить.' : 'Фото этой страницы нет на этом устройстве.', 'photo'); }
+      const res = await ocrPhoto(p.photo || 'd:' + p.photoDrive, b.title, { priority: !!priority, onWait: (sec) => { waitTill.set(i, Date.now() + sec * 1000); if (i === pos) markReady(); } });
+      const fresh = (await db.get('slices', s.id)) || s;
+      const pages = fresh.pages.slice();
+      pages[i] = Object.assign({}, pages[i], { number: res.number ?? pages[i].number ?? null, paragraphs: res.paragraphs, empty: !res.paragraphs.length });
+      s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
+      glossStart.delete(i);
+      if (i === pos && alive) { drawPage(); markReady(); }
+    })();
+    ocrWait.set(i, pr);
+    pr.then(() => { ocrWait.delete(i); ocrErr.delete(i); }, (e) => {
+      ocrWait.delete(i); ocrErr.set(i, e);
+      // a hiccup (network, busy AI): quietly try again a bit later, up to 3 times
+      const n2 = (tries.get('o' + i) || 0) + 1; tries.set('o' + i, n2);
+      if (n2 < 3 && !['key', 'daily', 'photo'].includes(e.kind)) setTimeout(() => { if (alive) { ocrErr.delete(i); if (i === pos) drawPage(); prefetch(); } }, 15000 * n2);
+      if (i === pos && alive) { drawPage(); markReady(); }
+    });
+    return pr;
+  }
   const waitTill = new Map();
   async function glossFor(i, priority) {
     if (hasWords(i)) return s.pages[i].words;
     if (glossWait.has(i)) return glossWait.get(i);
     glossStart.set(i, Date.now());
-    const pr = readText(s.pages[i].paragraphs, b.title, { priority: !!priority, onWait: (sec) => { waitTill.set(i, Date.now() + sec * 1000); if (i === pos) markReady(); } }).then(async (res) => {
+    const onWait = (sec) => { waitTill.set(i, Date.now() + sec * 1000); if (i === pos) markReady(); };
+    const src = s.pages[i].photo ? wordsPhoto(s.pages[i].photo, b.title, s.pages[i].paragraphs, { priority: !!priority, onWait }).then((words) => ({ words }))
+                                 : readText(s.pages[i].paragraphs, b.title, { priority: !!priority, onWait });
+    const pr = src.then(async (res) => {
+      let got = (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase);
+      // every word of the page should be covered: ask once more only for the ones that were skipped
+      const miss = missingWords(s.pages[i].paragraphs, got);
+      if (miss.length) {
+        try { got = got.concat(await readMissing(miss.slice(0, 60), s.pages[i].paragraphs, b.title, { priority: !!priority, onWait })); } catch {}
+      }
       const fresh = (await db.get('slices', s.id)) || s;
       const pages = fresh.pages.slice();
-      pages[i] = Object.assign({}, pages[i], { words: (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase) });
+      pages[i] = Object.assign({}, pages[i], { words: got, filled: true });
       s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
       return pages[i].words;
     });
@@ -570,7 +690,7 @@ async function reader(id, n) {
   }
   // older pages (read before words were stored together): prepare only the page being read and the next one
   // paragraph translations: made quietly in the background, page by page, after the words
-  const hasTr = (i) => !!(s.pages[i] && Array.isArray(s.pages[i].tr) && s.pages[i].tr.some(Boolean));
+  const hasTr = (i) => !!(s.pages[i] && ((Array.isArray(s.pages[i].tr) && s.pages[i].tr.some(Boolean)) || s.pages[i].empty));
   const trWait = new Map();
   function trFor(i) {
     if (hasTr(i)) return Promise.resolve(s.pages[i].tr);
@@ -609,12 +729,14 @@ async function reader(id, n) {
   sync.onState(() => { if (alive) syncBar(); });
   // background: while you read, every page of this slice gets ready — words first (nearest pages first), then translations
   let pfRunning = false;
-  const trErr = new Set();
+  const trErr = new Set(), fillErr = new Set();
   const fatal = (e) => e && (e.kind === 'key' || e.kind === 'daily');
   const order = () => { const n = s.pages.length, out = []; for (let k = pos; k < n; k++) out.push(k); for (let k = 0; k < pos; k++) out.push(k); return out; };
   // the page on screen never waits behind the others
   function current() {
-    if (hasWords(pos) || glossWait.has(pos) || needPull()) return;
+    if (needPull()) return;
+    if (needsOcr(pos)) { if (!ocrWait.has(pos) && !ocrErr.has(pos)) ocrFor(pos, true).then(() => current(), () => {}); markReady(); return; }
+    if (hasWords(pos) || glossWait.has(pos)) return;
     glossFor(pos, true).then(() => { glossErr.delete(pos); markReady(); }, (e) => { glossErr.set(pos, e); markReady(); });
     markReady();
   }
@@ -625,10 +747,35 @@ async function reader(id, n) {
     try {
       while (alive) {
         const ord = order();
-        let i = ord.find((k) => !hasWords(k) && !glossErr.has(k));
+        let i = ord.find((k) => (needsOcr(k) && !ocrErr.has(k)) || (!needsOcr(k) && !hasWords(k) && !glossErr.has(k) && !ocrErr.has(k)));
+        if (i !== undefined && needsOcr(i)) {
+          // queue every unrecognised page at once — they run 3 at a time, nearest first
+          const batch = ord.filter((k) => needsOcr(k) && !ocrErr.has(k));
+          const first = ocrFor(batch[0], batch[0] === pos);
+          batch.slice(1).forEach((k) => ocrFor(k, false).catch(() => {}));
+          try { await first; } catch (e) { if (fatal(e)) return; }
+          continue;
+        }
         if (i !== undefined) {
-          try { await glossFor(i, i === pos); glossErr.delete(i); } catch (e) { glossErr.set(i, e); if (i === pos) markReady(); if (fatal(e)) return; }
+          try { await glossFor(i, i === pos); glossErr.delete(i); drawDots(); } catch (e) {
+            glossErr.set(i, e); if (i === pos) markReady(); if (fatal(e)) return;
+            const n2 = (tries.get('g' + i) || 0) + 1; tries.set('g' + i, n2);
+            if (n2 < 3) setTimeout(() => { if (alive) { glossErr.delete(i); prefetch(); } }, 15000 * n2);
+          }
           if (i === pos) markReady();
+          continue;
+        }
+        // pages explained earlier with gaps: fill in the skipped words once
+        i = ord.find((k) => !needsOcr(k) && s.pages[k].paragraphs && s.pages[k].paragraphs.length && !s.pages[k].filled && !fillErr.has(k));
+        if (i !== undefined) {
+          try {
+            const pg = s.pages[i], miss = missingWords(pg.paragraphs, pg.words || []);
+            const extra = miss.length ? await readMissing(miss.slice(0, 60), pg.paragraphs, b.title) : [];
+            const fresh = (await db.get('slices', s.id)) || s;
+            const pages = fresh.pages.slice();
+            pages[i] = Object.assign({}, pages[i], { words: (pages[i].words || []).concat(extra), filled: true });
+            s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
+          } catch (e) { fillErr.add(i); if (fatal(e)) return; }
           continue;
         }
         i = ord.find((k) => !hasTr(k) && !trErr.has(k));
@@ -644,10 +791,32 @@ async function reader(id, n) {
     d.hidden = hasWords(pos);
     d.className = 'rstate' + (err ? ' err' : '');
     const t0 = glossStart.get(pos);
+    if (needsOcr(pos) && !ocrErr.has(pos)) { d.hidden = false; d.className = 'rstate'; d.innerHTML = `<i class="dot-spin" aria-hidden="true"></i>распознаём · ${activeName()}${t0 ? ' · ' + Math.round((Date.now() - t0) / 1000) + ' с' : ''}`; return; }
     const wt = Math.round(((waitTill.get(pos) || 0) - Date.now()) / 1000);
+    const eb = $('#errbar');
+    if (err) {
+      // a short mark in the header, the reason and the button in a bar that wraps
+      const e = glossErr.get(pos);
+      d.hidden = true;
+      if (eb) {
+        eb.innerHTML = `<div class="syncbar warn" role="status"><span>Эта страница не разобралась${e ? ': ' + esc(errMsg(e)) : ''}</span><button class="btn" id="regloss">Ещё раз</button></div>`;
+        $('#regloss').addEventListener('click', () => { glossErr.delete(pos); tries.delete('g' + pos); eb.innerHTML = ''; prefetch(); markReady(); });
+      }
+      drawDots(); return;
+    }
+    if (eb) eb.innerHTML = '';
+    drawDots();
     d.innerHTML = err ? 'разбор не готов' : wt > 0 ? `<i class="dot-spin" aria-hidden="true"></i>лимит ${activeName()} в минуту · ждём ${wt} с` : `<i class="dot-spin" aria-hidden="true"></i>готовим разбор · ${activeName()}${t0 ? ' · ' + Math.round((Date.now() - t0) / 1000) + ' с' : ''}`;
   }
-  const tick = setInterval(() => { if (!alive) return clearInterval(tick); if (glossWait.has(pos)) markReady(); }, 1000);
+  const tick = setInterval(() => { if (!alive) return clearInterval(tick); if (glossWait.has(pos) || ocrWait.has(pos)) markReady(); }, 1000);
+  // words of a page that have neither a breakdown nor a dictionary entry
+  function missingWords(paragraphs, got) {
+    const have = new Set();
+    got.forEach((w) => wordsOf(w.phrase).forEach((x) => have.add(x)));
+    const out = new Set();
+    paragraphs.forEach((p) => wordsOf(p).forEach((x) => { const a = x.replace(/’/g, "'"); if (!have.has(x) && !DICT.has(a) && !DICT.has(a.replace(/'(s|ll|re|ve|d|m)$/, '')) && !/^\d+$/.test(x)) out.add(x); }));
+    return [...out];
+  }
   function fromGloss(si, ti) {
     const items = hasWords(pos) ? s.pages[pos].words : null;
     if (!items) return null;
@@ -657,7 +826,7 @@ async function reader(id, n) {
     for (const it of items) {
       const w = wordsOf(it.phrase);
       if (!w.includes(t)) continue;
-      if (w.length > 1 && single && !['идиома', 'сленг', 'выражение'].includes(it.kind) && it.kind !== 'глагол') continue;
+      if (w.length > 1 && single && !['идиома', 'сленг', 'выражение'].includes(it.kind) && !/глагол/.test(it.kind || '')) continue;
       // the phrase must occur in this sentence around the tapped word
       for (let st = Math.max(0, ti - w.length + 1); st <= ti; st++) {
         let ok = true; for (let q = 0; q < w.length; q++) if (toks[st + q] !== w[q]) { ok = false; break; }
@@ -730,6 +899,8 @@ async function reader(id, n) {
       try { await glossWait.get(pos); } catch {}
       data = fromGloss(si, ti);
     }
+    // the breakdown is ready but lacks this word: just ask for it, no extra button
+    if (!data && !opts.ask && hasWords(pos)) return open(si, ti, { ask: true });
     if (!data && !opts.ask) {
       if (!active || active.si !== si || active.ti !== ti) return;
       const noPage = !hasWords(pos), err = glossErr.get(pos);
@@ -753,7 +924,7 @@ async function reader(id, n) {
     }
     if (!active || active.si !== si || active.ti !== ti) return;
     const phrase = data.phrase || word;
-    const multi = /\s/.test(phrase.trim()) && (['идиома', 'сленг', 'выражение'].includes(data.kind) || data.kind === 'глагол');
+    const multi = /\s/.test(phrase.trim()) && (['идиома', 'сленг', 'выражение'].includes(data.kind) || /глагол/.test(data.kind || ''));
     active.hits = multi ? findHits(si, ti, phrase) : [ti]; highlight(si, active.hits);
     // the box gets a word only when the reader taps «В коробку»
     const wid = id + ':' + hashStr(boxWord(word, data)).toString(36);
@@ -856,7 +1027,7 @@ async function wordsScreen(only) {
   let kind = 'all', book = only && titles.has(only) ? only : 'all';
   const draw = () => {
     const due = all.filter((w) => (w.due || 0) <= Date.now() && (book === 'all' || w.bookId === book)).length;
-    const list = all.filter((w) => (kind === 'all' || (kind === 'cool' && w.cool) || w.kind === kind || (kind === 'идиома' && w.kind === 'выражение')) && (book === 'all' || w.bookId === book)).sort((a, b) => b.createdAt - a.createdAt);
+    const list = all.filter((w) => (kind === 'all' || (kind === 'cool' && w.cool) || w.kind === kind || (kind === 'идиома' && w.kind === 'выражение') || (kind === 'глагол' && w.kind === 'фразовый глагол')) && (book === 'all' || w.bookId === book)).sort((a, b) => b.createdAt - a.createdAt);
     app.innerHTML = `<div class="screen">
       <header class="band" style="padding:calc(18px + var(--safe-t)) 20px 16px"><div class="wrap stack" style="padding:0;gap:12px">
         <div class="row" style="justify-content:space-between;align-items:baseline"><h1 style="margin:0;font:400 30px/1.05 var(--display)">Коробка слов</h1><span style="color:var(--on-rasp)">${all.length} ${plural(all.length, 'слово', 'слова', 'слов')}</span></div>
@@ -948,10 +1119,10 @@ async function calendarDialog(b) {
 // one-time hints
 const tipSeen = (k) => { try { return localStorage.getItem('readknead.tip.' + k) === '1'; } catch { return true; } };
 const markTip = (k) => { try { localStorage.setItem('readknead.tip.' + k, '1'); } catch {} };
-// what goes in the box: a verb as its infinitive (one word), everything else as tapped
+// what goes in the box: a verb in its base form (went → go), a phrasal verb as one unit (gave up → give up), everything else as tapped
 function boxWord(word, d) {
-  const l = String((d && d.lemma) || '').trim().toLowerCase();
-  return d && /глагол/.test(d.kind || '') && l && !/\s/.test(l) && /(ar|er|ir|ír|arse|erse|irse|írse)$/.test(l) ? l : String(word).toLowerCase();
+  const l = String((d && d.lemma) || '').trim().toLowerCase().replace(/^to\s+/, '').replace(/’/g, "'");
+  return d && /глагол/.test(d.kind || '') && l && /^[a-z']+(?: [a-z']+){0,2}$/.test(l) ? l : String(word).toLowerCase();
 }
 // older boxes: turn verb forms into infinitives once
 async function migrateVerbs() {

@@ -82,15 +82,42 @@ const geminiOut = () => ls.get('readknead.geminiOut') === ptDay();
 // which AI actually answers right now
 export function activeProvider() { return settings.provider === 'gemini' && geminiOut() && settings.backup ? settings.backup : settings.provider; }
 export const activeName = () => PROVIDERS[activeProvider()].name;
-let chain = Promise.resolve();
-let thinkOk = true;
-export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 120000 } = {}) {
+// AI answers sometimes come back as slightly broken JSON (cut off at the end, trailing commas, ``` fences) — fix what can be fixed
+export function lenientJSON(text) {
+  let t = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+  const tryParse = (x) => { try { return JSON.parse(x); } catch { try { return JSON.parse(x.replace(/,\s*([}\]])/g, '$1')); } catch { return undefined; } } };
+  let v = tryParse(t); if (v !== undefined) return v;
+  const a = t.indexOf('{'); if (a > 0) t = t.slice(a);
+  v = tryParse(t); if (v !== undefined) return v;
+  // cut off mid-way: close it after the last complete element
+  const cuts = []; const stack = []; let inStr = false, esc = false;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; continue; }
+    if (c === '"') inStr = true;
+    else if (c === '{' || c === '[') stack.push(c === '{' ? '}' : ']');
+    else if (c === '}' || c === ']') { stack.pop(); cuts.push([i + 1, stack.slice()]); }
+    else if (c === ',') cuts.push([i, stack.slice()]);
+  }
+  for (let k = cuts.length - 1, n = 0; k >= 0 && n < 80; k--, n++) {
+    const [i, st] = cuts[k];
+    v = tryParse(t.slice(0, i) + st.reverse().join(''));
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+// background requests to free Gemini: a few at a time (it limits requests per minute)
+const waiting = []; let busy = 0;
+function pump() { while (busy < 3 && waiting.length) { busy++; waiting.shift()(); } }
+let thinkOk = true, minimalOk = true;
+export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 120000, think = 'low' } = {}) {
   const run = async () => {
-    if (settings.provider !== 'gemini') return callOther(parts, { onWait, json, timeout });
-    if (geminiOut() && settings.backup) return callOther(parts, { onWait, json, timeout }, settings.backup);
+    if (settings.provider !== 'gemini') return callOther(parts, { onWait, json, timeout, think });
+    if (geminiOut() && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
     try { return await callGemini(); } catch (e) {
       if (e && e.kind === 'daily') ls.set('readknead.geminiOut', ptDay());
-      if (e && e.kind === 'daily' && settings.backup) return callOther(parts, { onWait, json, timeout }, settings.backup);
+      if (e && e.kind === 'daily' && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
       throw e;
     }
   };
@@ -100,7 +127,7 @@ export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 
     if (!settings.model) settings.model = await pickModel(key);
     const body = {
       contents: [{ role: 'user', parts }],
-      generationConfig: Object.assign({ temperature }, json ? { responseMimeType: 'application/json' } : {}, thinkOk ? { thinkingConfig: { thinkingLevel: 'low' } } : {})
+      generationConfig: Object.assign({ temperature, maxOutputTokens: 16384 }, json ? { responseMimeType: 'application/json' } : {}, thinkOk ? { thinkingConfig: { thinkingLevel: think === 'minimal' && !minimalOk ? 'low' : think } } : {})
     };
     for (let attempt = 0; attempt < 4; attempt++) {
       let res;
@@ -139,7 +166,7 @@ export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 
         continue;
       }
       if (res.status === 404) { settings.model = await pickModel(key); continue; }
-      if (res.status === 400 && thinkOk) { const t = await res.clone().text(); if (/think/i.test(t)) { thinkOk = false; delete body.generationConfig.thinkingConfig; continue; } }
+      if (res.status === 400 && thinkOk) { const t = await res.clone().text(); if (/think/i.test(t)) { if (body.generationConfig.thinkingConfig && body.generationConfig.thinkingConfig.thinkingLevel === 'minimal') { minimalOk = false; body.generationConfig.thinkingConfig.thinkingLevel = 'low'; } else { thinkOk = false; delete body.generationConfig.thinkingConfig; } continue; } }
       if (res.status === 400 || res.status === 401 || res.status === 403) {
         let msg = '';
         try { msg = (await res.json()).error.message || ''; } catch {}
@@ -153,17 +180,17 @@ export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 
       const text = ((cand && cand.content && cand.content.parts) || []).filter((p) => !p.thought).map((p) => p.text || '').join('');
       if (!text) throw new GeminiError('Gemini вернул пустой ответ. Попробуй ещё раз.', 'empty');
       if (!json) return text;
-      try { return JSON.parse(text); } catch {
-        const m = text.match(/\{[\s\S]*\}/);
-        if (m) { try { return JSON.parse(m[0]); } catch {} }
-        throw new GeminiError('Не получилось прочитать ответ Gemini. Попробуй ещё раз.', 'parse');
-      }
+      const parsed = lenientJSON(text);
+      if (parsed !== undefined) return parsed;
+      if (!body._reparsed) { body._reparsed = true; body.generationConfig.temperature = 0; continue; }
+      throw new GeminiError('Gemini ответил с ошибкой в данных.', 'parse');
     }
   };
   if ((arguments[1] && arguments[1].priority) || activeProvider() !== 'gemini') return run();
-  const p = chain.then(run, run);
-  chain = p.catch(() => {});
-  return p;
+  return new Promise((resolve, reject) => {
+    waiting.push(() => run().then(resolve, reject).finally(() => { busy--; pump(); }));
+    pump();
+  });
 }
 
 export async function fileToPart(file, maxSide = 1600) {
@@ -201,7 +228,7 @@ export function explain({ word, sentence, phrase, book }, opts) {
 {
  "phrase": "выражение из предложения, которое разбираешь (точно как в тексте)",
  "kind": "одно из: слово, глагол, фразовый глагол, идиома, сленг, выражение, имя",
- "lemma": "словарная форма по-английски (инфинитив для глаголов, ед. ч. для существительных)",
+ "lemma": "словарная форма по-английски: для глаголов инфинитив без to (went → go, running → run), фразовый глагол целиком (gave up → give up); для существительных ед. ч.",
  "lemma_ru": "перевод словарной формы",
  "meaning": "что это значит именно здесь — естественный русский перевод",
  "literal": "буквальный перевод, только если он заметно отличается от смысла, иначе пустая строка",
@@ -243,7 +270,7 @@ ${paragraphs.join('\n\n')}
 {"items":[{
  "phrase": "точно как в тексте (слово или выражение целиком)",
  "kind": "слово | глагол | фразовый глагол | идиома | сленг | выражение | имя",
- "lemma": "словарная форма по-английски",
+ "lemma": "словарная форма по-английски (глагол — инфинитив без to, фразовый глагол целиком)",
  "lemma_ru": "перевод словарной формы",
  "meaning": "что значит именно здесь",
  "literal": "буквально, только если сильно отличается от смысла, иначе пустая строка",
@@ -251,24 +278,30 @@ ${paragraphs.join('\n\n')}
  "grammar": "1 предложение про форму, если есть что объяснить, иначе пустая строка",
  "register": "разговорное/грубое/устаревшее или пустая строка"
 }]}`;
-  return call([{ text: prompt }], Object.assign({ timeout: 150000 }, opts));
+  return call([{ text: prompt }], Object.assign({ timeout: 150000, think: 'minimal' }, opts));
 }
 
-const WORDS_SPEC = `"items": [{"p": "слово точно как в тексте или идиома целиком", "k": "слово|глагол|фразовый глагол|идиома|сленг|выражение|имя", "l": "словарная форма", "lr": "её перевод", "m": "что значит здесь", "g": "1 короткое предложение про форму", "pa": [["часть", "форма: время, залог"]], "lit": "буквально", "r": "разговорное/грубое"}]`;
+const WORDS_SPEC = `"easy": {"слово как в тексте": "перевод здесь", ...},
+ "items": [{"p": "слово точно как в тексте или идиома целиком", "k": "слово|глагол|фразовый глагол|идиома|сленг|выражение|имя", "l": "словарная форма (глагол — инфинитив без to: went → go; фразовый глагол целиком: gave up → give up)", "lr": "её перевод", "m": "что значит здесь", "g": "1 короткое предложение про форму", "pa": [["часть", "форма: время, залог"]], "lit": "буквально", "r": "разговорное/грубое"}]`;
 const WORDS_RULES = `Правила разбора:
 - Эти частые слова у читателя уже есть в словаре — их НЕ выписывай: ${COMMON.join(', ')}.
-- "items": все остальные слова страницы (каждая словоформа один раз) и все неочевидные формы глаголов. Пиши только непустые поля: "g" и "pa" — для глаголов в сложной форме (had been waiting, was told, would have known) и неправильных глаголов в прошедшем (went, caught), "lit" — если буквальный смысл сильно отличается, "r" — если слово разговорное или грубое.
-- Фразовые глаголы (give up, run into), идиомы и сленг, смысл которых не складывается из слов (spill the beans, no way, gonna), — отдельным элементом "items" целиком, в дополнение к словам. Если фразовый глагол разорван дополнением (turned it off), "p" пиши точно как в тексте. Обычные сочетания («not enough») как выражения не выписывай.
+- "easy": простые слова, которым хватает перевода (обычные существительные, прилагательные, наречия в начальной форме) — только «слово: перевод».
+- "items": всё, где нужен разбор: глаголы в любой форме, кроме инфинитива (включая -ing, -ed и неправильные формы: went, caught, written); слова, у которых здесь особый смысл; сленг; разговорные и грубые слова. Каждая словоформа один раз. Пиши только непустые поля: "g" и "pa" — для глаголов в сложной форме (had been waiting, was told, would have known) и неправильных глаголов в прошедшем (went, caught), "lit" — если буквальный смысл сильно отличается, "r" — если слово разговорное или грубое.
+- Фразовые глаголы (give up, run into, put up with), идиомы и сленг, смысл которых не складывается из слов (spill the beans, no way, gonna), — отдельным элементом "items" целиком, в дополнение к словам. Если фразовый глагол разорван дополнением (turned it off), "p" пиши точно как в тексте. Обычные сочетания («not enough») как выражения не выписывай.
 - Всё по-русски и коротко: перевод — 1–4 слова.`;
 
 // compact answer → the word list the reader uses
 function expand(res) {
   const r = res || {}, words = [];
   (Array.isArray(r.items) ? r.items : []).forEach((x) => {
-    if (!x || !(x.p || x.phrase)) return;
+    if (!x || !(x.p || x.phrase) || !(x.m || x.meaning || x.lr)) return;
     words.push({ phrase: x.p || x.phrase, kind: x.k || x.kind || 'слово', lemma: x.l || x.lemma || '', lemma_ru: x.lr || x.lemma_ru || '', meaning: x.m || x.meaning || '', literal: x.lit || '', grammar: x.g || x.grammar || '', register: x.r || x.register || '', parts: (Array.isArray(x.pa) ? x.pa : []).map((q) => (Array.isArray(q) ? { text: q[0], note: q[1] || '' } : q)).filter((q) => q && q.text) });
   });
   const seen = new Set(words.map((w) => w.phrase.toLowerCase()));
+  Object.entries(r.easy && typeof r.easy === 'object' ? r.easy : {}).forEach(([w, m]) => {
+    if (seen.has(w.toLowerCase())) return; seen.add(w.toLowerCase());
+    words.push({ phrase: w, kind: 'слово', lemma: '', lemma_ru: '', meaning: String(m), literal: '', grammar: '', register: '', parts: [] });
+  });
   Object.entries(r.simple && typeof r.simple === 'object' ? r.simple : {}).forEach(([w, m]) => {
     if (seen.has(w.toLowerCase())) return;
     words.push({ phrase: w, kind: 'слово', lemma: '', lemma_ru: '', meaning: String(m), literal: '', grammar: '', register: '', parts: [] });
@@ -278,6 +311,24 @@ function expand(res) {
 }
 const intro = (book) => `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.`;
 
+// photo → just the text (short answer, fast)
+export async function ocrPage(imagePart, book, opts) {
+  const t = await call([{ text: `${intro(book)}
+На фото — страница книги. Перепиши текст точно: без перевода и исправлений, без колонтитулов и номера страницы, слова с переносом через дефис склей, сохрани абзацы и диалоговые тире. Подписи к картинкам и текст в рамочках — отдельными абзацами в том месте, где они стоят.
+Верни JSON: {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац", ...]}
+Если на фото нет страницы книги — верни пустой список.` }, imagePart], Object.assign({ timeout: 90000, think: 'minimal' }, opts));
+  return { number: t && t.number, paragraphs: ((t && t.paragraphs) || []).map((x) => String(x).trim()).filter(Boolean) };
+}
+export async function shrink(file, maxSide = 1600) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  if (bmp.close) bmp.close();
+  return new Promise((r) => c.toBlob(r, 'image/jpeg', 0.85));
+}
+
 // photo of a page → text, paragraph translations and every word, so later taps need no requests
 export async function readPage(imagePart, book, opts) {
   if (activeProvider() !== 'gemini') {
@@ -285,7 +336,7 @@ export async function readPage(imagePart, book, opts) {
     const t = await call([{ text: `${intro(book)}
 На фото — страница книги. Перепиши текст точно: без перевода и исправлений, без колонтитулов и номера страницы, слова с переносом через дефис склей, сохрани абзацы и диалоговые тире.
 Верни JSON: {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац", ...]}
-Если на фото нет страницы книги — верни пустые списки.` }, imagePart], Object.assign({ timeout: 120000 }, opts));
+Если на фото нет страницы книги — верни пустые списки.` }, imagePart], Object.assign({ timeout: 120000, think: 'minimal' }, opts));
     const paragraphs = (t && t.paragraphs) || [];
     const w = paragraphs.length ? await readText(paragraphs, book, opts) : { words: [] };
     return { number: t && t.number, paragraphs, tr: [], words: w.words };
@@ -316,21 +367,38 @@ ${ps.join('\n\n')}
 ${WORDS_RULES}
 
 Верни JSON:
-{${WORDS_SPEC}}` }], Object.assign({ timeout: 150000 }, opts));
+{${WORDS_SPEC}}` }], Object.assign({ timeout: 150000, think: 'minimal' }, opts));
   const groups = [];
-  if (activeProvider() === 'gemini') groups.push(paragraphs);
-  else {
-    // pieces of about 70 words, by whole paragraphs
+  {
+    // pieces of about 110 words, by whole paragraphs
     let cur = [], n = 0;
-    paragraphs.forEach((p) => { const k = p.split(/\s+/).length; if (cur.length && n + k > 70) { groups.push(cur); cur = []; n = 0; } cur.push(p); n += k; });
+    paragraphs.forEach((p) => { const k = p.split(/\s+/).length; if (cur.length && n + k > 110) { groups.push(cur); cur = []; n = 0; } cur.push(p); n += k; });
     if (cur.length) groups.push(cur);
   }
-  const parts = await Promise.all(groups.map(one));
+  const settled = await Promise.allSettled(groups.map(one));
+  if (!settled.some((x) => x.status === 'fulfilled')) throw settled[0].reason;
+  const parts = settled.map((x) => (x.status === 'fulfilled' ? x.value : null));
   const words = [], seen = new Set();
   parts.forEach((res) => {
     expand(res).forEach((w) => { const k = w.phrase.toLowerCase(); if (!seen.has(k)) { seen.add(k); words.push(w); } });
   });
   return { words };
+}
+
+// words the first pass skipped: a short follow-up just for them
+export async function readMissing(list, paragraphs, book, opts = {}) {
+  const res = await call([{ text: `${intro(book)}
+Вот текст:
+"""
+${paragraphs.join('\n\n')}
+"""
+Разбери ТОЛЬКО эти слова из текста, каждое обязательно: ${list.join(', ')}.
+Сокращения и аббревиатуры расшифруй (например, GP — general practitioner, терапевт; ASAP — as soon as possible, как можно скорее). Сокращённые формы (she'd, gonna, y'all) раскрой полностью. Имена собственные — кто или что это.
+"easy" — если хватает перевода, "items" — если нужен разбор (глагол в изменённой форме, фразовый глагол, особый смысл, сленг).
+
+Верни JSON:
+{${WORDS_SPEC}}` }], Object.assign({ timeout: 90000, think: 'minimal' }, opts));
+  return expand(res);
 }
 
 // paragraph translations, made in the background after the words
@@ -340,7 +408,7 @@ export async function translatePage(paragraphs, book, opts = {}) {
 
 ${paragraphs.map((p, i) => `[${i + 1}] ${p}`).join('\n\n')}
 
-Верни JSON: {"tr": ["перевод абзаца 1", ...]} — ровно ${paragraphs.length} строк по порядку.` }], Object.assign({ timeout: 120000 }, opts));
+Верни JSON: {"tr": ["перевод абзаца 1", ...]} — ровно ${paragraphs.length} строк по порядку.` }], Object.assign({ timeout: 120000, think: 'minimal' }, opts));
   const t = res && Array.isArray(res.tr) ? res.tr : [];
   return paragraphs.map((_, i) => String(t[i] || ''));
 }
@@ -376,7 +444,7 @@ async function pickOther(key, p) {
   return ids.find((id) => id === 'deepseek-flash') || ids.find((id) => /flash/.test(id)) || 'deepseek-flash';
 }
 
-async function callOther(parts, { onWait, json, timeout }, p = settings.provider) {
+async function callOther(parts, { onWait, json, timeout, think }, p = settings.provider) {
   const key = settings.keyFor(p), who = PROVIDERS[p].name;
   if (!key) throw new GeminiError(`Нужен ключ ${who}`, 'key');
   const M = { get model() { return settings.modelFor(p); }, set model(v) { settings.setFor(p, key, v); } };
@@ -395,7 +463,7 @@ async function callOther(parts, { onWait, json, timeout }, p = settings.provider
         { type: 'text', text: texts },
         ...imgs.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime_type};base64,${i.data}` } }))] }] };
       if (json) body.response_format = { type: 'json_object' };
-      if (extra && p === 'openai' && /^(gpt-5|o\d)/.test(M.model)) body.reasoning_effort = 'low';
+      if (extra && p === 'openai' && /^(gpt-5|o\d)/.test(M.model)) body.reasoning_effort = think === 'minimal' ? 'minimal' : 'low';
       if (extra && p === 'deepseek') body.max_tokens = 16000;
     }
     let res;
@@ -429,10 +497,9 @@ async function callOther(parts, { onWait, json, timeout }, p = settings.provider
       : ((data.choices && data.choices[0] && data.choices[0].message) || {}).content || '';
     if (!text) throw new GeminiError(`${who} вернул пустой ответ. Попробуй ещё раз.`, 'empty');
     if (!json) return text;
-    try { return JSON.parse(text); } catch {
-      const m = text.match(/\{[\s\S]*\}/);
-      if (m) { try { return JSON.parse(m[0]); } catch {} }
-      throw new GeminiError(`Не получилось прочитать ответ ${who}. Попробуй ещё раз.`, 'parse');
-    }
+    const parsed = lenientJSON(text);
+    if (parsed !== undefined) return parsed;
+    if (attempt < 3) continue;
+    throw new GeminiError(`${who} ответил с ошибкой в данных.`, 'parse');
   }
 }
