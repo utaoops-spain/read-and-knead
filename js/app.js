@@ -1170,8 +1170,8 @@ async function reader(id, n) {
       }
     });
   }
-  $('#page').addEventListener('click', (e) => {
-    const w = e.target.closest('.w'); if (!w) return;
+  let penAt = 0; // a pencil tap is handled by the lasso code; the click Safari may still send is ignored
+  const tapWord = (w) => {
     if (picking) {
       const si = +w.dataset.s, ti = +w.dataset.t;
       if (si !== picking.si) return;
@@ -1179,11 +1179,75 @@ async function reader(id, n) {
       return drawPick();
     }
     open(+w.dataset.s, +w.dataset.t);
+  };
+  $('#page').addEventListener('click', (e) => {
+    const w = e.target.closest('.w'); if (!w || Date.now() - penAt < 500) return;
+    tapWord(w);
   });
+
+  // Apple Pencil: circle words (or strike through them) to pick a word or a whole expression; a finger still taps and scrolls
+  $$('svg.ink').forEach((x) => x.remove());
+  const ink = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  ink.setAttribute('class', 'ink'); ink.setAttribute('aria-hidden', 'true');
+  ink.innerHTML = '<path/>';
+  document.body.appendChild(ink);
+  addEventListener('hashchange', () => ink.remove(), { once: true });
+  const inkPath = ink.firstChild;
+  let pen = null;
+  const isStylus = (e) => [...e.touches].some((t) => t.touchType === 'stylus');
+  // stop Safari from scrolling or selecting text while the pencil draws
+  $('#page').addEventListener('touchstart', (e) => { if (isStylus(e)) { e.preventDefault(); } }, { passive: false });
+  $('#page').addEventListener('touchmove', (e) => { if (pen && isStylus(e)) e.preventDefault(); }, { passive: false });
+  const drawInk = () => { inkPath.setAttribute('d', pen.pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join('')); };
+  $('#page').addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'pen') return;
+    e.preventDefault();
+    pen = { id: e.pointerId, pts: [[e.clientX, e.clientY]] };
+    try { $('#page').setPointerCapture(e.pointerId); } catch {}
+    ink.classList.remove('fade'); drawInk();
+  });
+  $('#page').addEventListener('pointermove', (e) => {
+    if (!pen || e.pointerId !== pen.id) return;
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    (evs.length ? evs : [e]).forEach((p) => pen.pts.push([p.clientX, p.clientY]));
+    drawInk();
+  });
+  const inside = (x, y, poly) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c; } return c; };
+  const endPen = (e) => {
+    if (!pen || e.pointerId !== pen.id) return;
+    const pts = pen.pts; pen = null; penAt = Date.now();
+    ink.classList.add('fade');
+    const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+    const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys);
+    if (bw < 10 && bh < 10) { // a tap with the pencil
+      const el = document.elementFromPoint(pts[0][0], pts[0][1]), w = el && el.closest('#page .w');
+      if (w) tapWord(w);
+      return;
+    }
+    const [sx, sy] = pts[0], [ex, ey] = pts[pts.length - 1];
+    const loop = Math.hypot(ex - sx, ey - sy) < Math.max(bw, bh) * 0.4; // a circle; otherwise a line through the words
+    const hits = $$('#page .w').filter((w) => {
+      const r = w.getBoundingClientRect(); if (!r.width) return false;
+      if (loop) return inside(r.left + r.width / 2, r.top + r.height / 2, pts);
+      return pts.some(([x, y]) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top && y <= r.bottom);
+    });
+    if (!hits.length) return;
+    // one sentence at a time: the one with the most words picked
+    const by = new Map();
+    hits.forEach((w) => { const si = +w.dataset.s; if (!by.has(si)) by.set(si, []); by.get(si).push(+w.dataset.t); });
+    const [si, tis] = [...by.entries()].sort((a, b) => b[1].length - a[1].length)[0];
+    if (by.size > 1) toast('Взяли слова из одного предложения');
+    if (tis.length === 1) { if (picking) stopPick(); return open(si, tis[0]); }
+    picking = { si, set: new Set(tis) };
+    $('.reader').classList.add('picking');
+    drawPick();
+  };
+  $('#page').addEventListener('pointerup', endPen);
+  $('#page').addEventListener('pointercancel', (e) => { if (pen && e.pointerId === pen.id) { pen = null; ink.classList.add('fade'); } });
   $('#aa').addEventListener('click', () => { fs = fs >= 23 ? 17 : fs + 2; try { localStorage.setItem('readknead.fs', fs); } catch {} const keep = $('#page .w'); $('#page').style.setProperty('--fs', fs + 'px'); layout(); });
   // swipe left/right to turn, re-split the page when the screen turns
   let tx = null, ty = 0;
-  $('#pbox').addEventListener('touchstart', (e) => { tx = e.touches[0].clientX; ty = e.touches[0].clientY; }, { passive: true });
+  $('#pbox').addEventListener('touchstart', (e) => { if (isStylus(e)) { tx = null; return; } tx = e.touches[0].clientX; ty = e.touches[0].clientY; }, { passive: true });
   $('#pbox').addEventListener('touchend', (e) => { if (tx === null || !paged()) return; const dx = e.changedTouches[0].clientX - tx, dy = e.changedTouches[0].clientY - ty; tx = null; if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) step(dx < 0 ? 1 : -1); });
   const relayout = () => { if (alive) layout(); };
   addEventListener('resize', relayout);
