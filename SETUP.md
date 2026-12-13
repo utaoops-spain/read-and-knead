@@ -1,0 +1,50 @@
+# Read&Knead — как запустить
+
+Приложение — обычные статичные файлы, без сборки и без сервера. Хостинг — бесплатный Cloudflare Pages.
+
+## 1. GitHub
+
+1. Создай репозиторий `read-and-knead` (можно приватный).
+2. Загрузи в него **всё содержимое** этой папки: `index.html`, `styles.css`, `js/`, иконки, `_headers`, `privacy.html` и т. д. Проще всего через сайт: **Add file → Upload files**, перетащить файлы и папку `js`, нажать **Commit changes**.
+
+## 2. Cloudflare Pages
+
+1. dash.cloudflare.com → **Workers & Pages → Create → Pages → Connect to Git**.
+2. Выбери репозиторий `read-and-knead`.
+3. Настройки сборки:
+   - Framework preset: **None**
+   - Build command: **оставить пустым**
+   - Build output directory: **/**
+4. **Save and Deploy**. Через минуту сайт будет на адресе вида `https://read-and-knead.pages.dev`.
+
+Каждый новый коммит в GitHub будет выкладываться автоматически.
+
+После этого приложение уже работает: каждый пользователь при первом входе подключает свой бесплатный ключ Gemini, данные хранятся на его устройстве.
+
+## 3. Вход через Google (синхронизация телефона и iPad)
+
+Без этого шага кнопки входа просто не видно. Всё бесплатно.
+
+1. Открой console.cloud.google.com, создай проект **Read&Knead**.
+2. **APIs & Services → Library** → найди **Google Drive API** → **Enable**.
+3. **Google Auth Platform → Branding** (или «OAuth consent screen»):
+   - App name: Read&Knead, support email — твоя почта
+   - Audience: **External**
+   - App home page: `https://read-and-knead.pages.dev`
+   - Privacy policy: `https://read-and-knead.pages.dev/privacy.html`
+   - Authorized domain: `read-and-knead.pages.dev`
+4. **Data access → Add or remove scopes** → добавь `https://www.googleapis.com/auth/drive.appdata` (он в разделе неконфиденциальных).
+5. **Clients → Create client → Web application**:
+   - Authorized JavaScript origins: `https://read-and-knead.pages.dev` (и свой домен, если подключишь)
+   - Redirect URIs не нужны.
+   - Скопируй **Client ID** (заканчивается на `.apps.googleusercontent.com`).
+6. Вставь Client ID в файл `js/config.js` вместо пустых кавычек и закоммить.
+7. Пока приложение в режиме **Testing**, войти могут только почты из списка **Audience → Test users** — добавь туда свою.
+8. Чтобы открыть вход для всех: **Audience → Publish app**. Для разрешения drive.appdata нужна только базовая проверка (название, логотип, ссылки на сайт и политику). Google может попросить подтвердить владение доменом — это делается через Google Search Console.
+
+## Что где хранится
+
+- Книги, текст страниц, коробка слов — IndexedDB в браузере пользователя.
+- Ключ Gemini — localStorage браузера пользователя.
+- При входе через Google — файл `readknead-data.json` в скрытой папке приложения в Google Drive пользователя.
+- Фото страниц нигде не сохраняются.
