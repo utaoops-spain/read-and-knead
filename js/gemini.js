@@ -1,4 +1,4 @@
-import { COMMON } from './dict.js';
+import { COMMON, DICT } from './dict.js';
 // Talks to Google Gemini directly from the browser with the user's own key.
 const API = 'https://generativelanguage.googleapis.com/v1beta/';
 const LS_KEY = 'readknead.geminiKey';
@@ -111,13 +111,14 @@ export function lenientJSON(text) {
 const waiting = []; let busy = 0;
 function pump() { while (busy < 3 && waiting.length) { busy++; waiting.shift()(); } }
 let thinkOk = true, minimalOk = true;
-export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 120000, think = 'low' } = {}) {
+export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 120000, think = 'low', priority = false } = {}) {
   const run = async () => {
     if (settings.provider !== 'gemini') return callOther(parts, { onWait, json, timeout, think });
     if (geminiOut() && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
     try { return await callGemini(); } catch (e) {
       if (e && e.kind === 'daily') ls.set('readknead.geminiOut', ptDay());
       if (e && e.kind === 'daily' && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
+      if (e && e.kind === 'busy' && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
       throw e;
     }
   };
@@ -133,7 +134,7 @@ export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 
       let res;
       const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeout);
       try {
-        res = await fetch(API + settings.model + ':generateContent', {
+        res = await fetch(API + (body._model || settings.model) + ':generateContent', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
           body: JSON.stringify({ contents: body.contents, generationConfig: body.generationConfig }),
@@ -160,6 +161,14 @@ export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 
           }
         } catch (e) { if (e instanceof GeminiError) throw e; }
         wait = Math.min(Math.max(wait, 5), 65);
+        if (priority) {
+          // the reader is waiting: another model has its own per-minute limit, then the backup AI
+          let list = []; try { list = JSON.parse(localStorage.getItem('readknead.models') || '[]'); } catch {}
+          const tried = (body._busy = body._busy || [body._model || settings.model]);
+          const next = list.find((m) => !tried.includes(m) && !/pro/i.test(m));
+          if (next) { tried.push(next); body._model = next; continue; }
+          if (settings.backup) throw new GeminiError('busy', 'busy');
+        }
         if (attempt === 3) throw new GeminiError('Gemini сейчас перегружен. Попробуй через минуту.', 'rate', wait);
         if (onWait) onWait(wait);
         await sleep(wait * 1000);
@@ -218,12 +227,13 @@ export function ocr(imageParts, opts) {
   return call([{ text: prompt }, ...imageParts], opts);
 }
 
-export function explain({ word, sentence, phrase, book }, opts) {
+export function explain({ word, sentence, phrase, book, whole, context }, opts) {
   const prompt = `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.
+${around(context, null, [])}${SENSE}
 Читатель нажал на ${phrase ? `выражение «${phrase}»` : `слово «${word}»`} в предложении:
 «${sentence}»
 
-Разбери именно это слово в этом контексте. Расширяй до выражения ТОЛЬКО если слово — часть составной формы глагола (had been waiting, would have said), фразового глагола (give up, figure out, put up with) или настоящей идиомы/сленга, смысл которых не складывается из слов (spill the beans, no way, gonna). Обычные сочетания вроде «not enough», «my mother's house» — НЕ выражения: разбирай только нажатое слово.
+${whole ? `Читатель сам выделил эти слова как одно выражение. Разбери их ВМЕСТЕ, как одно целое: "phrase" — ровно «${phrase}», "kind" — идиома (или выражение, если смысл складывается из слов), "lemma" — всё выражение в словарной форме (например, pull somebody's leg, give up), "lemma_ru" — его обычный перевод, "meaning" — смысл именно здесь.` : `Разбери именно это слово в этом контексте. Расширяй до выражения ТОЛЬКО если слово — часть составной формы глагола (had been waiting, would have said), фразового глагола (give up, figure out, put up with) или настоящей идиомы/сленга, смысл которых не складывается из слов (spill the beans, no way, gonna). Обычные сочетания вроде «not enough», «my mother's house» — НЕ выражения: разбирай только нажатое слово.`}
 Отвечай по-русски, коротко и просто. Верни JSON:
 {
  "phrase": "выражение из предложения, которое разбираешь (точно как в тексте)",
@@ -281,13 +291,26 @@ ${paragraphs.join('\n\n')}
   return call([{ text: prompt }], Object.assign({ timeout: 150000, think: 'minimal' }, opts));
 }
 
-const WORDS_SPEC = `"easy": {"слово как в тексте": "перевод здесь", ...},
- "items": [{"p": "слово точно как в тексте или идиома целиком", "k": "слово|глагол|фразовый глагол|идиома|сленг|выражение|имя", "l": "словарная форма (глагол — инфинитив без to: went → go; фразовый глагол целиком: gave up → give up)", "lr": "её перевод", "m": "что значит здесь", "g": "1 короткое предложение про форму", "pa": [["часть", "форма: время, залог"]], "lit": "буквально", "r": "разговорное/грубое"}]`;
+const WORDS_SPEC = `"easy": {"слово как в тексте": "перевод", ...},
+ "items": [{"p": "слово или выражение точно как в тексте", "k": "слово|глагол|фразовый глагол|идиома|сленг|выражение|имя", "l": "словарная форма (глагол — инфинитив без to: went → go; у выражения и фразового глагола — всё целиком в словарной форме: gave up → give up, pulling my leg → pull somebody's leg)", "lr": "обычный словарный перевод", "m": "что значит именно в этом предложении", "g": "1 короткое предложение про форму", "pa": [["часть", "форма: время, залог"]], "lit": "буквально", "r": "разговорное/грубое"}]`;
+// text around the piece being explained: the model needs the story to pick the right sense
+const around = (ctx, all, piece) => {
+  const t = [ctx || '', all && all.length > piece.length ? all.join('\n\n') : ''].filter(Boolean).join('\n\n');
+  return t ? `Текст вокруг — только чтобы понять сюжет и контекст, его НЕ разбирай:\n<<<\n${t}\n>>>\n\n` : '';
+};
+const SENSE = `Если у слова несколько значений (буквальное, сленговое, кулинарное, переносное), выбирай то, что подходит по сюжету и ситуации в тексте вокруг, а не самое частое.`;
+const DICT_LINE = [...DICT].filter(([w]) => !w.includes(' ')).map(([w, t]) => `${w}=${t}`).join('; ');
 const WORDS_RULES = `Правила разбора:
-- Эти частые слова у читателя уже есть в словаре — их НЕ выписывай: ${COMMON.join(', ')}.
-- "easy": простые слова, которым хватает перевода (обычные существительные, прилагательные, наречия в начальной форме) — только «слово: перевод».
-- "items": всё, где нужен разбор: глаголы в любой форме, кроме инфинитива (включая -ing, -ed и неправильные формы: went, caught, written); слова, у которых здесь особый смысл; сленг; разговорные и грубые слова. Каждая словоформа один раз. Пиши только непустые поля: "g" и "pa" — для глаголов в сложной форме (had been waiting, was told, would have known) и неправильных глаголов в прошедшем (went, caught), "lit" — если буквальный смысл сильно отличается, "r" — если слово разговорное или грубое.
-- Фразовые глаголы (give up, run into, put up with), идиомы и сленг, смысл которых не складывается из слов (spill the beans, no way, gonna), — отдельным элементом "items" целиком, в дополнение к словам. Если фразовый глагол разорван дополнением (turned it off), "p" пиши точно как в тексте. Обычные сочетания («not enough») как выражения не выписывай.
+- Слова с большой буквы не в начале предложения (кроме «I») — обычно имена и прозвища (Sweet Dio): выписывай их в "items" с "k": "имя" и поясни, кто это, а не переводи по словарю.
+- Сначала прочитай предложение целиком и пойми его смысл. Значение слова бери из контекста, а не из словаря: имя персонажа — имя, иностранное слово — его перевод, опечатка распознавания — то слово, которое имелось в виду.
+- У читателя есть словарик частых слов (слово=перевод): ${DICT_LINE}.
+  Слово из словарика НЕ выписывай, только если словарный перевод точно подходит здесь. Если здесь у него другой смысл — обязательно выпиши его в "items" с правильным "m".
+- "easy": простые слова, у которых обычный перевод и есть смысл здесь (существительные, прилагательные, наречия в начальной форме) — «слово: перевод».
+- "items": всё остальное: глаголы в любой форме, кроме инфинитива (включая -ing, -ed и неправильные формы: went, caught, written); фразовые глаголы; слова, у которых здесь особый или переносный смысл; имена; сленг; разговорные и грубые слова. Каждая словоформа один раз.
+  "lr" — обязательно: обычный словарный перевод начальной формы. "m" — обязательно: смысл именно в этом предложении с учётом контекста (может совпадать с "lr").
+  Остальные поля только непустые: "g" и "pa" — для глаголов в сложной форме (had been waiting, was told, would have known) и неправильных глаголов в прошедшем (went, caught), "lit" — если буквальный смысл сильно отличается, "r" — если слово разговорное или грубое.
+- Фразовые глаголы (give up, run into, put up with, sleep in) — ВСЕГДА одним элементом "items" целиком, а не по словам: "k": "фразовый глагол", "p" — как в тексте (если разорван дополнением — turned it off — тоже как в тексте), "l" — в словарной форме (give up).
+- Устойчивые выражения и идиомы, смысл которых не складывается из слов (pull someone's leg, kick the bucket, spill the beans, no way, gonna), — ОБЯЗАТЕЛЬНО отдельным элементом "items" целиком, в дополнение к отдельным словам: "k": "идиома", "p" — слова выражения подряд, как они стоят в тексте, "l" — выражение в словарной форме (pull somebody's leg; overslept → oversleep), "lr" и "m" — его смысл, "lit" — буквально. Обычные сочетания («not enough») как выражения не выписывай.
 - Всё по-русски и коротко: перевод — 1–4 слова.`;
 
 // compact answer → the word list the reader uses
@@ -309,7 +332,10 @@ function expand(res) {
   if (Array.isArray(r.words)) r.words.forEach((x) => x && x.phrase && !seen.has(x.phrase.toLowerCase()) && words.push(x));
   return words;
 }
-const intro = (book) => `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.`;
+// what the reader knows about the book: her own notes and terms collected while reading
+let bookNotes = '';
+export function setBookNotes(b) { bookNotes = b ? [b.notes ? 'Заметки читателя (это точно верно, опирайся на них): ' + b.notes : '', b.gloss && b.gloss.length ? 'Слова и выражения этой книги, которые уже встречались:\n' + b.gloss.join('\n') : ''].filter(Boolean).join('\n') : ''; }
+const intro = (book) => `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.${bookNotes ? `\nО книге:\n${bookNotes}\nТермины и выражения из этого списка переводи именно так, как в нём сказано.` : ''}`;
 
 // photo → just the text (short answer, fast)
 export async function ocrPage(imagePart, book, opts) {
@@ -358,6 +384,7 @@ ${WORDS_RULES}
 // text of a page → paragraph translations and every word. Paid AIs get it in parallel pieces.
 export async function readText(paragraphs, book, opts = {}) {
   const one = (ps) => call([{ text: `${intro(book)}
+${around(opts.context, paragraphs, ps)}${SENSE}
 Вот текст. Разбери слова, чтобы потом читатель мог нажимать на любое слово без новых запросов.
 
 """
@@ -388,6 +415,7 @@ ${WORDS_RULES}
 // words the first pass skipped: a short follow-up just for them
 export async function readMissing(list, paragraphs, book, opts = {}) {
   const res = await call([{ text: `${intro(book)}
+${around(opts.context, null, [])}${SENSE}
 Вот текст:
 """
 ${paragraphs.join('\n\n')}
@@ -404,13 +432,20 @@ ${paragraphs.join('\n\n')}
 // paragraph translations, made in the background after the words
 export async function translatePage(paragraphs, book, opts = {}) {
   const res = await call([{ text: `${intro(book)}
+${around(opts.context, null, [])}${SENSE}
 Переведи каждый абзац на русский — естественно, как в хорошем художественном переводе. Абзацев: ${paragraphs.length}.
 
 ${paragraphs.map((p, i) => `[${i + 1}] ${p}`).join('\n\n')}
 
-Верни JSON: {"tr": ["перевод абзаца 1", ...]} — ровно ${paragraphs.length} строк по порядку.` }], Object.assign({ timeout: 120000, think: 'minimal' }, opts));
+Ещё в "ex" выпиши фразовые глаголы и устойчивые выражения и идиомы из текста, смысл которых не складывается из слов (gave up, pulling my leg, kicked the bucket, slept in), — если есть.
+Ещё в "gl" выпиши новые для списка «О книге» имена, прозвища, места и особые термины этой книги, которые будут встречаться дальше — каждый одной короткой строкой «как в тексте по-английски — что это в книге». Только если есть.
+Верни JSON: {"gl": ["...", ...], "tr": ["перевод абзаца 1", ...], "ex": [{"p": "слова выражения подряд, точно как в тексте", "l": "словарная форма выражения", "lr": "обычный перевод", "m": "смысл здесь", "lit": "буквально"}]} — "tr" ровно ${paragraphs.length} строк по порядку.` }], Object.assign({ timeout: 120000, think: 'minimal' }, opts));
   const t = res && Array.isArray(res.tr) ? res.tr : [];
-  return paragraphs.map((_, i) => String(t[i] || ''));
+  const tr = paragraphs.map((_, i) => String(t[i] || ''));
+  tr.gl = (res && Array.isArray(res.gl) ? res.gl : []).map(String).filter((x) => x.length > 3 && x.length < 140);
+  tr.ex = (res && Array.isArray(res.ex) ? res.ex : []).filter((x) => x && x.p && /\s/.test(String(x.p).trim()) && (x.m || x.lr))
+    .map((x) => ({ phrase: String(x.p).trim(), kind: 'идиома', lemma: x.l || '', lemma_ru: x.lr || '', meaning: x.m || x.lr || '', literal: x.lit || '', grammar: '', register: '', parts: [] }));
+  return tr;
 }
 
 /* ---------- paid providers: ChatGPT, Claude, DeepSeek (user's own key, straight from the browser) ---------- */

@@ -342,3 +342,8 @@ h2 { font: 400 22px/1.2 var(--display); margin: 0; }
 #errbar .syncbar { margin: 0 16px 8px; }
 @media (min-width: 700px) { #errbar .syncbar { margin: 0 56px 8px; } }
 .rstate { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* marking a set expression by hand */
+.reader.picking #page .w.dim{opacity:.4}
+.reader.picking #page .w:not(.dim){cursor:pointer;text-decoration:underline dotted color-mix(in srgb,var(--rasp) 55%,transparent);text-underline-offset:4px}
+

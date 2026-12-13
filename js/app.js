@@ -1,6 +1,6 @@
 import { db, uid } from './db.js';
 import { lookup, DICT } from './dict.js';
-import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, ocrPage, shrink, explain, translateSentence, GeminiError } from './gemini.js';
+import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, ocrPage, shrink, explain, translateSentence, GeminiError } from './gemini.js';
 import * as sync from './sync.js';
 import { wordText, setText, wordCard, setCard, shareImage, shareText } from './share.js';
 import { cakeSVG, layersSVG, boxSVG, candySVG } from './art.js';
@@ -373,6 +373,7 @@ async function bookScreen(id) {
 /* upload: photos live in memory until recognised */
 const pending = new Map();
 async function upload(id, n) {
+  useBook(await db.get('books', id));
   const b = await db.get('books', id);
   if (!b) return go('#/');
   n = +n;
@@ -486,15 +487,18 @@ function ocrPhoto(photoId, title, opts = {}) {
 }
 
 const wordJobs = new Map();
+const GV = 6;
+let curVer = String(GV); // rules version + the reader's notes: a change in either redoes the pages once
+const useBook = (b) => { setBookNotes(b); curVer = GV + '.' + hashStr((b && b.notes) || ''); }; // version of the breakdown rules: older pages are redone once in the background
 function wordsPhoto(photoId, title, paragraphs, opts = {}) {
   if (wordJobs.has(photoId)) return wordJobs.get(photoId);
   const p = (async () => {
     const ph = await db.get('photos', photoId);
-    if (ph && ph.words) return ph.words;
-    const res = await readText(paragraphs, title, { priority: !!opts.priority, onWait: opts.onWait });
+    if (ph && ph.words && ph.gv === curVer) return ph.words;
+    const res = await readText(paragraphs, title, { priority: !!opts.priority, onWait: opts.onWait, context: opts.context });
     const words = (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase);
     const cur = await db.get('photos', photoId);
-    if (cur) await db.put('photos', Object.assign({}, cur, { words }));
+    if (cur) await db.put('photos', Object.assign({}, cur, { words, gv: curVer }));
     return words;
   })();
   wordJobs.set(photoId, p);
@@ -512,6 +516,7 @@ function sentencesOf(text) { return text.match(/[^.!?…]+(?:[.!?…]+[»"”’
 let fs = 19; try { fs = +localStorage.getItem('readknead.fs') || 19; } catch {}
 
 async function reader(id, n) {
+  useBook(await db.get('books', id));
   n = +n;
   const b = await db.get('books', id);
   let s = await db.get('slices', `${id}:${n}`);
@@ -664,23 +669,26 @@ async function reader(id, n) {
     return pr;
   }
   const waitTill = new Map();
-  async function glossFor(i, priority) {
-    if (hasWords(i)) return s.pages[i].words;
+  // the end of the previous page: the story the model needs to pick the right sense
+  const prevText = (i) => { const p = i > 0 && s.pages[i - 1] && s.pages[i - 1].paragraphs; if (!p || !p.length) return ''; return p.join('\n\n').split(/\s+/).slice(-220).join(' '); };
+  const pageCtx = (i) => [prevText(i), ((s.pages[i] && s.pages[i].paragraphs) || []).join('\n\n')].filter(Boolean).join('\n\n');
+  async function glossFor(i, priority, redo) {
+    if (hasWords(i) && !redo) return s.pages[i].words;
     if (glossWait.has(i)) return glossWait.get(i);
     glossStart.set(i, Date.now());
     const onWait = (sec) => { waitTill.set(i, Date.now() + sec * 1000); if (i === pos) markReady(); };
-    const src = s.pages[i].photo ? wordsPhoto(s.pages[i].photo, b.title, s.pages[i].paragraphs, { priority: !!priority, onWait }).then((words) => ({ words }))
-                                 : readText(s.pages[i].paragraphs, b.title, { priority: !!priority, onWait });
+    const src = s.pages[i].photo ? wordsPhoto(s.pages[i].photo, b.title, s.pages[i].paragraphs, { priority: !!priority, onWait, context: prevText(i) }).then((words) => ({ words }))
+                                 : readText(s.pages[i].paragraphs, b.title, { priority: !!priority, onWait, context: prevText(i) });
     const pr = src.then(async (res) => {
       let got = (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase);
       // every word of the page should be covered: ask once more only for the ones that were skipped
       const miss = missingWords(s.pages[i].paragraphs, got);
       if (miss.length) {
-        try { got = got.concat(await readMissing(miss.slice(0, 60), s.pages[i].paragraphs, b.title, { priority: !!priority, onWait })); } catch {}
+        try { got = got.concat(await readMissing(miss.slice(0, 60), s.pages[i].paragraphs, b.title, { priority: !!priority, onWait, context: prevText(i) })); } catch {}
       }
       const fresh = (await db.get('slices', s.id)) || s;
       const pages = fresh.pages.slice();
-      pages[i] = Object.assign({}, pages[i], { words: got, filled: true });
+      pages[i] = Object.assign({}, pages[i], { fv: 4, gv: curVer, words: got.concat((pages[i].words || []).filter((w) => w && w.mine && !got.some((x) => x.phrase === w.phrase))), filled: true });
       s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
       return pages[i].words;
     });
@@ -695,10 +703,16 @@ async function reader(id, n) {
   function trFor(i) {
     if (hasTr(i)) return Promise.resolve(s.pages[i].tr);
     if (trWait.has(i)) return trWait.get(i);
-    const pr = translatePage(s.pages[i].paragraphs, b.title).then(async (tr) => {
+    const pr = translatePage(s.pages[i].paragraphs, b.title, { context: prevText(i) }).then(async (tr) => {
       const fresh = (await db.get('slices', s.id)) || s;
       const pages = fresh.pages.slice();
-      pages[i] = Object.assign({}, pages[i], { tr });
+      if (tr.gl && tr.gl.length) {
+        const bk = await db.get('books', id);
+        if (bk) { const have = new Set((bk.gloss || []).map((x) => x.split(/\s[—-]\s/)[0].trim().toLowerCase())); const add = tr.gl.filter((x) => !have.has(x.split(/\s[—-]\s/)[0].trim().toLowerCase()));
+          if (add.length) { const nb = await db.put('books', Object.assign({}, bk, { gloss: (bk.gloss || []).concat(add).slice(-60) })); setBookNotes(nb); } }
+      }
+      const ex = (tr.ex || []).filter((x) => !(pages[i].words || []).some((w) => w && w.phrase.toLowerCase() === x.phrase.toLowerCase()));
+      pages[i] = Object.assign({}, pages[i], { tr: [...tr] }, ex.length && hasWords(i) ? { words: pages[i].words.concat(ex) } : {});
       s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
       return tr;
     });
@@ -765,15 +779,20 @@ async function reader(id, n) {
           if (i === pos) markReady();
           continue;
         }
-        // pages explained earlier with gaps: fill in the skipped words once
-        i = ord.find((k) => !needsOcr(k) && s.pages[k].paragraphs && s.pages[k].paragraphs.length && !s.pages[k].filled && !fillErr.has(k));
+        // pages explained by older rules (dictionary over context, idioms skipped): redo once, quietly
+        i = ord.find((k) => !needsOcr(k) && !s.pages[k].empty && s.pages[k].paragraphs && s.pages[k].paragraphs.length && s.pages[k].gv !== curVer && !fillErr.has(k));
+        if (i !== undefined) {
+          try { await glossFor(i, false, true); } catch (e) { fillErr.add(i); if (fatal(e)) return; }
+          continue;
+        }
+        i = ord.find((k) => !needsOcr(k) && !s.pages[k].empty && s.pages[k].gv === curVer && s.pages[k].fv !== 4 && !fillErr.has(k));
         if (i !== undefined) {
           try {
             const pg = s.pages[i], miss = missingWords(pg.paragraphs, pg.words || []);
-            const extra = miss.length ? await readMissing(miss.slice(0, 60), pg.paragraphs, b.title) : [];
+            const extra = miss.length ? await readMissing(miss.slice(0, 60), pg.paragraphs, b.title, { context: prevText(i) }) : [];
             const fresh = (await db.get('slices', s.id)) || s;
             const pages = fresh.pages.slice();
-            pages[i] = Object.assign({}, pages[i], { words: (pages[i].words || []).concat(extra), filled: true });
+            pages[i] = Object.assign({}, pages[i], { words: (pages[i].words || []).concat(extra), fv: 4 });
             s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
           } catch (e) { fillErr.add(i); if (fatal(e)) return; }
           continue;
@@ -815,6 +834,7 @@ async function reader(id, n) {
     got.forEach((w) => wordsOf(w.phrase).forEach((x) => have.add(x)));
     const out = new Set();
     paragraphs.forEach((p) => wordsOf(p).forEach((x) => { const a = x.replace(/’/g, "'"); if (!have.has(x) && !DICT.has(a) && !DICT.has(a.replace(/'(s|ll|re|ve|d|m)$/, '')) && !/^\d+$/.test(x)) out.add(x); }));
+    paragraphs.forEach((p) => { for (const m of p.matchAll(/([^\s«"“”‘’—–-])?\s+(\p{Lu}[\p{L}\p{M}]+)/gu)) { const x = m[2].toLowerCase(); if (m[1] && !/[.!?…:]/.test(m[1]) && x !== 'i' && !have.has(x)) out.add(x); } });
     return [...out];
   }
   function fromGloss(si, ti) {
@@ -827,11 +847,10 @@ async function reader(id, n) {
       const w = wordsOf(it.phrase);
       if (!w.includes(t)) continue;
       if (w.length > 1 && single && !['идиома', 'сленг', 'выражение'].includes(it.kind) && !/глагол/.test(it.kind || '')) continue;
-      // the phrase must occur in this sentence around the tapped word
-      for (let st = Math.max(0, ti - w.length + 1); st <= ti; st++) {
-        let ok = true; for (let q = 0; q < w.length; q++) if (toks[st + q] !== w[q]) { ok = false; break; }
-        if (ok && (!best || w.length > best.n)) best = { it, n: w.length };
-      }
+      // the phrase must occur in this sentence around the tapped word (an expression may have a word or two inside)
+      if (w.length === 1) { if (t === w[0] && !best) best = { it, n: 1 }; continue; }
+      const hit = findHits(si, ti, it.phrase);
+      if (hit.length === w.length && (!best || w.length > best.n)) best = { it, n: w.length };
     }
     return best ? best.it : null;
   }
@@ -851,6 +870,7 @@ async function reader(id, n) {
     hits.forEach((ti) => { const e = $(`.w[data-s="${si}"][data-t="${ti}"]`); if (e) e.classList.add('hit'); });
   }
   function closeSheet() {
+    if (picking) stopPick();
     active = null; $$('.w.hit').forEach((e) => e.classList.remove('hit'));
     $('.reader').classList.remove('sheet-open'); const pb = $('#pbox'); if (pb) pb.style.setProperty('--lift', '0px');
     if (wide()) emptyAside(); else sheet.classList.remove('open');
@@ -893,7 +913,8 @@ async function reader(id, n) {
     $('#xs').addEventListener('click', closeSheet);
     const ck = 'x2|' + word.toLowerCase() + '|' + sentence;
     let data = fromGloss(si, ti) || await db.cacheGet(ck);
-    if (!data && !opts.ask && lookup(word)) data = { phrase: word, kind: 'слово', lemma: '', lemma_ru: '', meaning: lookup(word), literal: '', grammar: '', register: '', parts: [], dict: true };
+    const isName = /^\p{Lu}/u.test(word) && !/^I(?:['’]\p{L}+)?$/u.test(word) && sentences[si].toks.slice(0, ti).some((x) => /\p{L}/u.test(x)); // mid-sentence capital: a name, not a dictionary word (not "I", not the first word after a quote mark)
+    if (!data && !opts.ask && !isName && lookup(word)) data = { phrase: word, kind: 'слово', lemma: '', lemma_ru: '', meaning: lookup(word), literal: '', grammar: '', register: '', parts: [], dict: true };
     if (!data && glossWait.has(pos)) {
       const l = $('#lt'); if (l) l.textContent = 'Страница ещё разбирается, это один запрос на всю страницу…';
       try { await glossWait.get(pos); } catch {}
@@ -913,7 +934,7 @@ async function reader(id, n) {
       return;
     }
     if (!data) {
-      try { data = await explain({ word, sentence, book: b.title }, { priority: true, onWait: (sec) => { const l = $('#lt'); if (l) l.textContent = `Лимит ${aiName()}: ждём ${sec} сек…`; } }); await db.cachePut(ck, data); }
+      try { data = await explain({ word, sentence, book: b.title, context: pageCtx(pos) }, { priority: true, onWait: (sec) => { const l = $('#lt'); if (l) l.textContent = `Лимит ${aiName()}: ждём ${sec} сек…`; } }); await db.cachePut(ck, data); }
       catch (e) {
         if (!active || active.si !== si || active.ti !== ti) return;
         sheetIn.innerHTML = `<div class="sheet-head"><span class="label">Разбор</span><button class="icon-btn close" id="xs" aria-label="Закрыть разбор">${I.close}</button></div><div class="phrase">${esc(word)}</div><div class="err">${esc(errMsg(e))}</div><button class="btn block" id="again">Попробовать ещё раз</button>`;
@@ -943,7 +964,7 @@ async function reader(id, n) {
           <div class="row" style="align-items:flex-start"><div class="grow"><div class="phrase" lang="en">${esc(phrase)}</div>
             ${lemma ? `<div class="lemma">${lemma}</div>` : ''}</div>
             ${canSpeak ? `<button class="icon-btn" id="sp" aria-label="Произнести" style="background:var(--rasp-soft);color:var(--rasp)">${I.speak}</button>` : ''}</div>
-          <div class="meaning"><small>Здесь значит</small><div>${esc(d.meaning || '—')}</div></div>
+          <div class="meaning"><small>${d.dict ? 'Перевод' : 'Здесь значит'}</small><div>${esc(d.meaning || '—')}</div></div>
           ${tiles.length ? `<div class="tiles phone-only${tiles.length === 1 || (d.literal || '').length + formText.replace(/<[^>]+>/g, '').length > 70 ? ' one' : ''}">${tiles.join('')}</div>` : ''}
           ${d.similar ? `<div class="sim phone-only">Похоже: <span lang="en">${esc(d.similar)}</span></div>` : ''}
           ${d.literal ? `<div class="tip wide-only"><small>Буквально</small>${esc(d.literal)}</div>` : ''}
@@ -953,6 +974,7 @@ async function reader(id, n) {
           ${d.similar ? `<div class="tip wide-only"><small>Похоже</small>${esc(d.similar)}</div>` : ''}
           <div id="trans"></div>
           <button class="btn ghost block" id="tr">Всё предложение</button>
+          ${/\s/.test(String(phrase).trim()) ? '' : `<button class="btn ghost block" id="ex">Часть выражения</button>`}
           <div class="box-row"><button class="btn dark" id="bx">${inBox ? I.check + 'В коробке' : I.plus + 'В коробку'}</button><button class="cool-sq" id="cool" aria-pressed="false" aria-label="Прикольное слово">${I.cherryO}</button></div>
           ${tipSeen('cool') ? '' : `<div class="coach" id="coach" role="note"><div><b>Прикольные слова</b><br>Нажми на вишенку, если слово тебе понравилось: оно попадёт в коробку с отметкой, а потом им можно поделиться с друзьями.</div><button class="btn ghost" id="coachok">Понятно</button></div>`}
         </div>
@@ -967,7 +989,7 @@ async function reader(id, n) {
     const addToBox = async (cool) => {
         const bw = boxWord(word, d), verb = bw !== word.toLowerCase();
         // verbs: the infinitive goes in the box, the form from the book is kept next to it
-        const rec = await db.put('words', { id: wid, bookId: id, sliceN: n, word: verb ? bw : word, form: verb ? word : '', formMeaning: verb ? d.meaning || '' : '', phrase: verb ? bw : phrase, kind: d.kind || 'слово', lemma: d.lemma || '', meaning: verb ? d.lemma_ru || d.meaning || '' : d.meaning || '', sentence, data: d, level: 0, due: Date.now(), createdAt: Date.now() });
+        const rec = await db.put('words', { id: wid, bookId: id, sliceN: n, word: verb ? bw : word, form: verb ? (/\s/.test(bw) ? phrase : word) : '', formMeaning: verb ? d.meaning || '' : '', phrase: verb ? bw : phrase, kind: d.kind || 'слово', lemma: d.lemma || '', meaning: verb ? d.lemma_ru || d.meaning || '' : d.meaning || '', sentence, data: d, level: 0, due: Date.now(), createdAt: Date.now() });
         words.push(rec); inBox = true;
         if (cool) { const r2 = await db.put('words', Object.assign({}, rec, { cool: true })); words[words.length - 1] = r2; paint(r2); }
         toast(cool ? `Прикольное слово — в коробке${verb ? ': ' + bw : ''}` : verb ? `Положили в коробку: ${bw}` : 'Положили в коробку');
@@ -986,6 +1008,7 @@ async function reader(id, n) {
       words = words.map((w) => (w.id === wid ? r2 : w)); paint(r2);
       toast(r2.cool ? 'Отмечено как прикольное' : 'Отметка снята');
     });
+    if ($('#ex')) $('#ex').addEventListener('click', () => pickPhrase(active.si, active.ti));
     $('#tr').addEventListener('click', async () => {
       const box = $('#trans'), btn = $('#tr'); btn.disabled = true;
       box.innerHTML = '<div class="loading"><div class="spin" aria-hidden="true"></div>Переводим предложение…</div>';
@@ -1002,7 +1025,56 @@ async function reader(id, n) {
     });
   }
 
-  $('#page').addEventListener('click', (e) => { const w = e.target.closest('.w'); if (w) open(+w.dataset.s, +w.dataset.t); });
+  // a set expression the AI missed: the reader marks its words herself
+  let picking = null;
+  function pickPhrase(si, ti) {
+    picking = { si, set: new Set([ti]) };
+    $('.reader').classList.add('picking');
+    drawPick();
+  }
+  function stopPick() { picking = null; $('.reader').classList.remove('picking'); $$('.w.dim').forEach((e) => e.classList.remove('dim')); }
+  function drawPick() {
+    const { si, set } = picking, idx = [...set].sort((x, y) => x - y);
+    highlight(si, idx);
+    $$('#page .w').forEach((e) => e.classList.toggle('dim', +e.dataset.s !== si));
+    const text = idx.map((t) => sentences[si].toks[t]).join(' ');
+    sheetIn.innerHTML = `<div class="sheet-head"><span class="label">Выражение</span><button class="icon-btn close" id="xs" aria-label="Отменить">${I.close}</button></div>
+      <div class="phrase" lang="en">${esc(text)}</div>
+      <p class="note" style="margin:0">Нажимай на слова этого предложения, чтобы добавить или убрать</p>
+      <button class="btn dark block" id="pk"${idx.length < 2 ? ' disabled' : ''}>Разобрать вместе · 1 запрос</button>
+      <button class="btn ghost block" id="pc">Отмена</button>`;
+    const cancel = () => { const { si: a1 } = picking; const first = idx[0]; stopPick(); open(a1, first); };
+    $('#xs').addEventListener('click', cancel); $('#pc').addEventListener('click', cancel);
+    $('#pk').addEventListener('click', async () => {
+      if (idx.length < 2) return;
+      const sentence = sentences[si].text, page = pos;
+      const want = wordsOf(text).join(' ');
+      if ((s.pages[page].words || []).some((w) => w && wordsOf(w.phrase).join(' ') === want)) { stopPick(); return open(si, idx[0]); }
+      sheetIn.innerHTML = `<div class="sheet-head"><span class="label">Выражение</span></div><div class="phrase" lang="en">${esc(text)}</div><div class="loading"><div class="spin" aria-hidden="true"></div><span id="lt">Разбираем выражение…</span></div>`;
+      try {
+        const d = await explain({ word: text, phrase: text, sentence, book: b.title, whole: true, context: pageCtx(page) }, { priority: true, onWait: (sec) => { const l = $('#lt'); if (l) l.textContent = `Лимит ${aiName()}: ждём ${sec} сек…`; } });
+        const item = Object.assign({}, d, { phrase: text, kind: d && d.kind === 'выражение' ? 'выражение' : 'идиома', mine: true });
+        const fresh = (await db.get('slices', s.id)) || s;
+        const pages = fresh.pages.slice();
+        pages[page] = Object.assign({}, pages[page], { words: (pages[page].words || []).filter((w) => !(w && w.phrase === text)).concat([item]) });
+        s = await db.put('slices', Object.assign({}, fresh, { pages }));
+        stopPick(); open(si, idx[0]);
+      } catch (e) {
+        sheetIn.innerHTML = `<div class="sheet-head"><span class="label">Выражение</span><button class="icon-btn close" id="xs" aria-label="Закрыть">${I.close}</button></div><div class="phrase">${esc(text)}</div><div class="err">${esc(errMsg(e))}</div><button class="btn block" id="again">Попробовать ещё раз</button>`;
+        $('#xs').addEventListener('click', () => { stopPick(); closeSheet(); }); $('#again').addEventListener('click', drawPick);
+      }
+    });
+  }
+  $('#page').addEventListener('click', (e) => {
+    const w = e.target.closest('.w'); if (!w) return;
+    if (picking) {
+      const si = +w.dataset.s, ti = +w.dataset.t;
+      if (si !== picking.si) return;
+      if (picking.set.has(ti)) { if (picking.set.size > 1) picking.set.delete(ti); } else picking.set.add(ti);
+      return drawPick();
+    }
+    open(+w.dataset.s, +w.dataset.t);
+  });
   $('#aa').addEventListener('click', () => { fs = fs >= 23 ? 17 : fs + 2; try { localStorage.setItem('readknead.fs', fs); } catch {} const keep = $('#page .w'); $('#page').style.setProperty('--fs', fs + 'px'); layout(); });
   // swipe left/right to turn, re-split the page when the screen turns
   let tx = null, ty = 0;
@@ -1122,6 +1194,8 @@ const markTip = (k) => { try { localStorage.setItem('readknead.tip.' + k, '1'); 
 // what goes in the box: a verb in its base form (went → go), a phrasal verb as one unit (gave up → give up), everything else as tapped
 function boxWord(word, d) {
   const l = String((d && d.lemma) || '').trim().toLowerCase().replace(/^to\s+/, '').replace(/’/g, "'");
+  // a set expression goes in the box whole, in its dictionary form (pull somebody's leg)
+  if (d && /идиома|выражение|сленг/.test(d.kind || '') && /\s/.test(String(d.phrase || '').trim())) return (/\s/.test(l) ? l : String(d.phrase).trim().toLowerCase());
   return d && /глагол/.test(d.kind || '') && l && /^[a-z']+(?: [a-z']+){0,2}$/.test(l) ? l : String(word).toLowerCase();
 }
 // older boxes: turn verb forms into infinitives once
