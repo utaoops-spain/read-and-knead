@@ -299,11 +299,12 @@ const around = (ctx, all, piece) => {
   return t ? `Текст вокруг — только чтобы понять сюжет и контекст, его НЕ разбирай:\n<<<\n${t}\n>>>\n\n` : '';
 };
 const SENSE = `Если у слова несколько значений (буквальное, сленговое, кулинарное, переносное), выбирай то, что подходит по сюжету и ситуации в тексте вокруг, а не самое частое.`;
-const DICT_LINE = [...DICT].filter(([w]) => !w.includes(' ')).map(([w, t]) => `${w}=${t}`).join('; ');
-const WORDS_RULES = `Правила разбора:
+// only the dictionary words that occur in this text: keeps each request small
+const dictLine = (text) => { const have = new Set(String(text).toLowerCase().match(/[\p{L}\p{M}]+/gu) || []); return [...DICT].filter(([w]) => have.has(w)).map(([w, t]) => `${w}=${t}`).join('; ') || '—'; };
+const wordsRules = (text) => `Правила разбора:
 - Слова с большой буквы не в начале предложения (кроме «I») — обычно имена и прозвища (Sweet Dio): выписывай их в "items" с "k": "имя" и поясни, кто это, а не переводи по словарю.
 - Сначала прочитай предложение целиком и пойми его смысл. Значение слова бери из контекста, а не из словаря: имя персонажа — имя, иностранное слово — его перевод, опечатка распознавания — то слово, которое имелось в виду.
-- У читателя есть словарик частых слов (слово=перевод): ${DICT_LINE}.
+- У читателя есть словарик частых слов (слово=перевод): ${dictLine(text)}.
   Слово из словарика НЕ выписывай, только если словарный перевод точно подходит здесь. Если здесь у него другой смысл — обязательно выпиши его в "items" с правильным "m".
 - "easy": простые слова, у которых обычный перевод и есть смысл здесь (существительные, прилагательные, наречия в начальной форме) — «слово: перевод».
 - "items": всё остальное: глаголы в любой форме, кроме инфинитива (включая -ing, -ed и неправильные формы: went, caught, written); фразовые глаголы; слова, у которых здесь особый или переносный смысл; имена; сленг; разговорные и грубые слова. Каждая словоформа один раз.
@@ -334,7 +335,7 @@ function expand(res) {
 }
 // what the reader knows about the book: her own notes and terms collected while reading
 let bookNotes = '';
-export function setBookNotes(b) { bookNotes = b ? [b.notes ? 'Заметки читателя (это точно верно, опирайся на них): ' + b.notes : '', b.gloss && b.gloss.length ? 'Слова и выражения этой книги, которые уже встречались:\n' + b.gloss.join('\n') : ''].filter(Boolean).join('\n') : ''; }
+export function setBookNotes(b) { bookNotes = b ? [b.summary ? 'Краткое содержание прочитанного: ' + b.summary : '', b.notes ? 'Заметки читателя (это точно верно, опирайся на них): ' + b.notes : '', b.gloss && b.gloss.length ? 'Слова и выражения этой книги, которые уже встречались:\n' + b.gloss.join('\n') : ''].filter(Boolean).join('\n') : ''; }
 const intro = (book) => `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.${bookNotes ? `\nО книге:\n${bookNotes}\nТермины и выражения из этого списка переводи именно так, как в нём сказано.` : ''}`;
 
 // photo → just the text (short answer, fast)
@@ -372,13 +373,25 @@ export async function readPage(imagePart, book, opts) {
 1) Перепиши текст страницы точно: без перевода, без исправлений. Без колонтитулов и номера страницы. Слова с переносом через дефис в конце строки склей. Сохрани абзацы и диалоговые тире.
 2) Разбери слова страницы.
 
-${WORDS_RULES}
+${wordsRules(ps.join(' '))}
 
 Верни JSON:
 {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац по-английски", ...],
  ${WORDS_SPEC}}
 Если на фото нет страницы книги — верни пустые списки.` }, imagePart], Object.assign({ timeout: 180000 }, opts));
   return { number: res && res.number, paragraphs: (res && res.paragraphs) || [], tr: [], words: expand(res) };
+}
+
+// the story so far, from all the recognised text: gives every later request the book's context
+export async function summarizeBook(text, old, book, opts = {}) {
+  const res = await call([{ text: `${intro(book)}
+${old ? `Краткое содержание до этого места:\n${old}\n\n` : ''}Вот следующие страницы книги:
+<<<
+${text}
+>>>
+Обнови краткое содержание книги так, чтобы оно помогало правильно переводить дальше: о чём книга, где и с кем происходит действие, кто есть кто (имена, прозвища, кто кому кем приходится), особые термины, названия и прозвища, которые встречаются в книге, и что они значат именно в ней (команды, места, блюда, шутки). До 250 слов, по-русски, без пересказа мелких событий.
+Верни JSON: {"summary": "..."}` }], Object.assign({ timeout: 150000, think: 'minimal' }, opts));
+  return String((res && res.summary) || '').trim();
 }
 
 // text of a page → paragraph translations and every word. Paid AIs get it in parallel pieces.
@@ -391,15 +404,15 @@ ${around(opts.context, paragraphs, ps)}${SENSE}
 ${ps.join('\n\n')}
 """
 
-${WORDS_RULES}
+${wordsRules(paragraphs.join(' '))}
 
 Верни JSON:
 {${WORDS_SPEC}}` }], Object.assign({ timeout: 150000, think: 'minimal' }, opts));
   const groups = [];
   {
-    // pieces of about 110 words, by whole paragraphs
+    // pieces of about 260 words (usually the whole page), by whole paragraphs
     let cur = [], n = 0;
-    paragraphs.forEach((p) => { const k = p.split(/\s+/).length; if (cur.length && n + k > 110) { groups.push(cur); cur = []; n = 0; } cur.push(p); n += k; });
+    paragraphs.forEach((p) => { const k = p.split(/\s+/).length; if (cur.length && n + k > 260) { groups.push(cur); cur = []; n = 0; } cur.push(p); n += k; });
     if (cur.length) groups.push(cur);
   }
   const settled = await Promise.allSettled(groups.map(one));

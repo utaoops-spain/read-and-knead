@@ -44,27 +44,23 @@ function roundRect(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); 
 async function fontsReady() {
   try { await Promise.all(['400 80px "Yeseva One"', '700 40px Manrope', 'italic 400 40px Lora'].map((f) => document.fonts.load(f))); } catch {}
 }
-function header(ctx, W, title) {
-  ctx.fillStyle = C.rasp; ctx.fillRect(0, 0, W, 190);
-  scallops(ctx, 190, W, C.rasp);
-  ctx.fillStyle = C.gold; ctx.font = '400 34px "Yeseva One"'; ctx.textAlign = 'left';
-  ctx.fillText('MIL', 70, 92); ctx.fillStyle = C.cream; ctx.font = '400 54px "Yeseva One"'; ctx.fillText('HOJAS', 70, 150);
-  ctx.textAlign = 'right'; ctx.fillStyle = '#FFE6EE'; ctx.font = '700 32px Manrope'; ctx.fillText(title, W - 70, 132);
-  ctx.textAlign = 'left';
-}
-function footer(ctx, W, H) {
-  ctx.fillStyle = C.muted; ctx.font = '600 28px Manrope'; ctx.textAlign = 'center';
-  ctx.fillText('Читаю по-английски в Read&Knead · ' + SITE, W / 2, H - 56); ctx.textAlign = 'left';
+// story picture: a plain raspberry band with scallops on top and at the bottom, no logo or text
+// (the top and bottom 250px are covered by the stories interface, so content stays in between)
+const W = 1080, H = 1920, SAFE_T = 280, SAFE_B = H - 280;
+function frame(ctx) {
+  ctx.fillStyle = C.cream; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = C.rasp; ctx.fillRect(0, 0, W, 150); scallops(ctx, 150, W, C.rasp);
+  ctx.fillRect(0, H - 150, W, 150);
+  ctx.save(); ctx.translate(0, H - 150); ctx.scale(1, -1); scallops(ctx, 0, W, C.rasp); ctx.restore();
 }
 const toBlob = (cv) => new Promise((r) => cv.toBlob(r, 'image/png'));
 
-// one word, 1080×1350
+// one word, a 1080×1920 story
 export async function wordCard(w) {
   await fontsReady();
-  const W = 1080, H = 1350, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const ctx = cv.getContext('2d');
-  ctx.fillStyle = C.cream; ctx.fillRect(0, 0, W, H);
-  header(ctx, W, 'прикольное слово');
+  frame(ctx);
   // lay out twice: first to measure, then centered between the header and the footer
   const lay = (y, draw) => {
     if (draw) cherry(ctx, W - 150, y - 40, 46);
@@ -82,34 +78,42 @@ export async function wordCard(w) {
     }
     return y;
   };
-  const top = 240, bottom = H - 110, h = lay(0, false) + 100;
-  lay(top + Math.max(0, (bottom - top - h) / 2) + 100, true);
-  footer(ctx, W, H);
+  const h = lay(0, false) + 100;
+  lay(SAFE_T + Math.max(0, (SAFE_B - SAFE_T - h) / 2) + 100, true);
   return toBlob(cv);
 }
 
-// a set of words, 1080×1350 (up to 9 per picture)
+// a set of words, a 1080×1920 story (up to 12 per picture)
 export async function setCard(list) {
   await fontsReady();
-  const W = 1080, H = 1350, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const ctx = cv.getContext('2d');
-  ctx.fillStyle = C.cream; ctx.fillRect(0, 0, W, H);
-  header(ctx, W, 'прикольные слова');
-  const rows = list.slice(0, 9), rh = Math.min(112, (H - 420) / Math.max(rows.length, 1));
-  let y = 250 + Math.max(0, (H - 110 - 250 - rows.length * rh - (list.length > 9 ? 50 : 0)) / 2);
+  frame(ctx);
+  const rows = list.slice(0, 12), rh = Math.min(170, (SAFE_B - SAFE_T - 60) / Math.max(rows.length, 1));
+  const fw = Math.round(rh * .38), fm = Math.round(rh * .28); // fewer words, bigger letters
+  let y = SAFE_T + Math.max(0, (SAFE_B - SAFE_T - rows.length * rh - (list.length > 12 ? 50 : 0)) / 2);
   rows.forEach((w, i) => {
     ctx.fillStyle = '#fff'; roundRect(ctx, 60, y, W - 120, rh - 16, 28); ctx.fill();
-    cherry(ctx, 110, y + rh / 2 + 4, 18);
-    ctx.fillStyle = C.rasp; ctx.font = '400 46px "Yeseva One"';
-    const word = w.word || w.phrase; ctx.fillText(word, 150, y + rh / 2 + 8);
+    const cy = y + (rh - 16) / 2; // middle of the plate: text and cherry centre on it
+    cherry(ctx, 112, cy + rh * .05, rh * .16);
+    ctx.textBaseline = 'middle';
+    const word = w.word || w.phrase;
+    // a long expression (pull somebody's leg) shrinks to fit the plate
+    let f1 = fw; ctx.font = `400 ${f1}px "Yeseva One"`;
+    while (f1 > 24 && ctx.measureText(word).width > W - 240) { f1 -= 2; ctx.font = `400 ${f1}px "Yeseva One"`; }
     const ww = ctx.measureText(word).width;
-    ctx.fillStyle = C.choc; ctx.font = '600 34px Manrope';
-    const m = wrap(ctx, '— ' + w.meaning, W - 230 - ww)[0] || '';
-    ctx.fillText(m, 170 + ww, y + rh / 2 + 6);
+    ctx.font = `600 ${fm}px Manrope`;
+    const mean = '— ' + w.meaning, oneLine = ctx.measureText(mean).width <= W - 240 - ww;
+    // no room for the meaning next to the word: the meaning goes on a second line under it
+    const yw = oneLine ? cy : cy - fm * .55, ym = oneLine ? cy : cy + f1 * .5;
+    ctx.fillStyle = C.rasp; ctx.font = `400 ${f1}px "Yeseva One"`; ctx.fillText(word, 160, yw);
+    ctx.fillStyle = C.choc; ctx.font = `600 ${oneLine ? fm : Math.round(fm * .85)}px Manrope`;
+    const ls = wrap(ctx, oneLine ? mean : w.meaning, oneLine ? W - 240 - ww : W - 240);
+    ctx.fillText((ls[0] || '') + (ls.length > 1 ? '…' : ''), oneLine ? 180 + ww : 160, ym);
+    ctx.textBaseline = 'alphabetic';
     y += rh;
   });
-  if (list.length > 9) { ctx.fillStyle = C.muted; ctx.font = '600 30px Manrope'; ctx.fillText(`и ещё ${list.length - 9}…`, 70, y + 30); }
-  footer(ctx, W, H);
+  if (list.length > 12) { ctx.fillStyle = C.muted; ctx.font = '600 30px Manrope'; ctx.fillText(`и ещё ${list.length - 12}…`, 70, y + 30); }
   return toBlob(cv);
 }
 

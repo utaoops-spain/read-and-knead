@@ -1,6 +1,6 @@
 import { db, uid } from './db.js';
 import { lookup, DICT } from './dict.js';
-import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, ocrPage, shrink, explain, translateSentence, GeminiError } from './gemini.js';
+import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, summarizeBook, ocrPage, shrink, explain, translateSentence, GeminiError } from './gemini.js';
 import * as sync from './sync.js';
 import { wordText, setText, wordCard, setCard, shareImage, shareText } from './share.js';
 import { cakeSVG, layersSVG, boxSVG, candySVG } from './art.js';
@@ -55,7 +55,7 @@ function tabbar(cur) {
   const t = (h, k, icon, label) => `<a href="${h}" ${cur === k ? 'aria-current="page"' : ''}>${icon}${label}</a>`;
   return `<nav class="tabbar" aria-label="Разделы">${t('#/', 'shelf', I.shelf, 'Полка')}${t('#/words', 'words', I.box, 'Коробка слов')}${t('#/settings', 'settings', I.gear, 'Настройки')}</nav>`;
 }
-const logo = (small) => `<h1 class="logo${small ? ' small' : ''}" aria-label="Read&amp;Knead"><span class="mil" aria-hidden="true">READ &amp;</span><span class="bar"></span><span class="hojas" aria-hidden="true">KNEAD</span><span class="bar"></span></h1>`;
+const logo = (small) => `<h1 class="logo${small === 'line' ? ' line' : small ? ' small' : ''}" aria-label="Read&amp;Knead"><span class="mil" aria-hidden="true">READ &amp;</span><span class="bar"></span><span class="hojas" aria-hidden="true">KNEAD</span><span class="bar"></span></h1>`;
 function errMsg(e) { return e instanceof GeminiError ? e.message : (e && e.message) || 'Что-то пошло не так'; }
 
 /* ---------- book math ---------- */
@@ -63,7 +63,7 @@ const isAdvent = (b) => b.mode === 'advent';
 function plan(b) {
   if (isAdvent(b)) return { per: 0, count: b.days };
   const len = Math.max(1, b.totalPages - b.startPage + 1);
-  const per = Math.max(1, Math.ceil(len / b.days));
+  const per = b.per > 0 ? b.per : Math.max(1, Math.ceil(len / b.days));
   const count = Math.ceil(len / per);
   return { per, count };
 }
@@ -76,7 +76,23 @@ function range(b, n) {
 const label = (b, n) => isAdvent(b) ? `день ${n}` : `стр. ${range(b, n).from}–${range(b, n).to}`;
 const unit = (b, n, cap) => (isAdvent(b) ? (cap ? 'День ' : 'день ') : (cap ? 'Кусочек ' : 'кусочек ')) + n;
 const readIn = (st, g) => { let k = 0; for (let n = g.from; n <= g.to; n++) { const s = st.byN.get(n); if (s && s.status === 'read') k++; } return k; };
-function sliceDate(b, n) { const d = new Date(b.startDate); d.setDate(d.getDate() + n - 1); return d; }
+// reading rhythm: every N days (1 = daily) or once a month ('m')
+const everyOf = (b) => (b && b.every) || 1;
+function addEvery(d, every, k) { const x = new Date(d); x.setHours(0, 0, 0, 0); if (every === 'm') x.setMonth(x.getMonth() + k); else x.setDate(x.getDate() + k * every); return x; }
+const everyText = (e) => e === 'm' ? 'раз в месяц' : e === 1 ? 'каждый день' : e === 7 ? 'раз в неделю' : `раз в ${e} ${plural(e, 'день', 'дня', 'дней')}`;
+const shortDate = (d) => d.toLocaleDateString('ru', { weekday: 'short', day: 'numeric', month: 'short' }).replace('.', '');
+function sliceDate(b, n) { return addEvery(b.startDate, everyOf(b), n - 1); }
+// when a slice is due: counted from the last slice read, so a late slice moves the plan instead of piling up
+function dueDate(b, st, n) {
+  const e = everyOf(b);
+  // daily books: the current slice is always today's, as in the book card
+  if (e === 1) return addEvery(today0(), 1, n - st.cur);
+  let last = null;
+  st.byN.forEach((s) => { if (s.status === 'read' && !s.skipped && s.readAt && s.n < st.cur && (!last || s.n > last.n)) last = s; });
+  const base = last ? addEvery(last.readAt, e, 1) : sliceDate(b, st.cur);
+  return addEvery(base, e, n - st.cur);
+}
+const today0 = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; };
 // Big books: one small cake per calendar month.
 function groups(b) {
   const { count } = plan(b);
@@ -171,16 +187,19 @@ async function welcome(changing) {
 
 async function shelf() {
   const books = (await db.all('books')).sort((a, b) => (b.lastOpenedAt || b.createdAt) - (a.lastOpenedAt || a.createdAt));
-  let today = '';
-  if (books.length) {
-    const b = books[0], a = await nextAction(b);
+  // every book's next slice and when it is due: all the ones due today get a card
+  const plans = await Promise.all(books.map(async (b) => { const act = await nextAction(b); return { b, a: act, due: act.st.done ? null : dueDate(b, act.st, act.st.cur) }; }));
+  const t0 = today0();
+  const dueNow = plans.filter((p) => p.due && p.due <= t0).sort((x, y) => x.due - y.due);
+  const ahead = plans.filter((p) => p.due && p.due > t0).sort((x, y) => x.due - y.due);
+  const card = ({ b, a, due }) => {
     const g = groups(b), gi = Math.max(0, g.findIndex((x) => a.st.cur >= x.from && a.st.cur <= x.to));
     const grp = a.st.done ? g[g.length - 1] : g[gi];
-    const doneIn = readIn(a.st, grp);
-    today = `<section class="card stack" aria-labelledby="today-h">
-      <div class="label" id="today-h">${a.st.done ? 'Книга прочитана' : 'Сегодняшний кусочек'}</div>
+    const tag = a.st.done ? 'Книга прочитана' : !due ? '' : due > t0 ? 'Следующий · ' + shortDate(due) : +due === +t0 ? 'Сегодня' : 'Ждёт с ' + due.toLocaleDateString('ru', { day: 'numeric', month: 'short' }).replace('.', '');
+    return `<section class="card stack today-card">
+      <div class="label">${tag}</div>
       <div class="today">
-        <div class="cake">${cakeSVG({ n: grp.to - grp.from + 1, done: doneIn, label: `Торт книги: съедено ${a.st.read} из ${a.st.count}` })}</div>
+        <div class="cake">${cakeSVG({ n: grp.to - grp.from + 1, done: readIn(a.st, grp), label: `Торт книги: съедено ${a.st.read} из ${a.st.count}` })}</div>
         <div class="stack" style="gap:3px">
           <div class="t">${esc(b.title)}</div>
           ${b.author ? `<div style="font:italic 14px var(--book);color:var(--muted)">${esc(b.author)}</div>` : ''}
@@ -189,7 +208,19 @@ async function shelf() {
         </div>
       </div>
       <a class="btn block" href="${a.href}">${a.label}</a>
-      ${a.sub ? `<div class="small muted center" style="margin-top:-6px">${a.sub}</div>` : ''}
+      <div class="small muted center sub" style="margin-top:-6px">${a.sub || ''}</div>
+    </section>`;
+  };
+  let today = '';
+  if (books.length) {
+    // nothing due: the nearest slice, which can be read early; with no plans at all, the last opened book
+    const shown = dueNow.concat(ahead);
+    if (!shown.length) shown.push(plans[0]);
+    const withSub = shown.some((p) => p.a.sub);
+    today = `<section class="home-sec" aria-labelledby="today-h">
+      <div class="sec-head"><h2 id="today-h" style="margin:0">${dueNow.length ? 'Сегодня читаю' : 'Сегодня отдыхаем'}</h2>${dueNow.length > 1 ? `<span class="small muted">${dueNow.length} ${plural(dueNow.length, 'кусочек', 'кусочка', 'кусочков')}</span>` : ''}</div>
+      <div class="todays${shown.length > 1 ? ' many' : ''}${withSub ? '' : ' nosub'}" id="todays" data-n="${Math.min(shown.length, 3)}">${shown.map(card).join('')}</div>
+      ${shown.length > 1 ? `<div class="tdots" aria-hidden="true">${shown.map((_, k) => `<i${k ? '' : ' class="on"'}></i>`).join('')}</div>` : ''}
     </section>`;
   }
   const covers = await Promise.all(books.map(async (b, i) => {
@@ -215,18 +246,22 @@ async function shelf() {
   app.innerHTML = `<div class="screen">
     <header class="band hero"><a class="icon-btn ring corner" href="#/settings" aria-label="Настройки">${I.gear}</a>${logo()}<p>Читаем по-английски — слой за слоем</p></header>
     <div class="scallop" aria-hidden="true"></div>
-    <main class="wrap stack" style="padding-top:12px">
+    <main class="wrap stack home" style="padding-top:16px">
       ${syncChip}
       ${today || `<section class="card stack center"><h2>Добавь первую книгу</h2><p class="muted" style="margin:0">Укажи, сколько в ней страниц и за сколько дней хочешь прочитать, — и торт сам разрежется на кусочки.</p><a class="btn block" href="#/new">Новая книга</a>${sync.available() && !sync.state.enabled ? `<p class="small muted" style="margin:4px 0 0">Уже читали на другом устройстве?</p><button class="btn ghost block" id="restore">${I.cloud}Восстановить из Google Drive</button>` : ''}</section>`}
       ${week}
-      <section class="stack" style="gap:10px">
-        <h2>Моя полка</h2>
+      <section class="home-sec">
+        <div class="sec-head"><h2>Моя полка</h2></div>
         <div class="shelf">${covers.join('')}
           <a class="book" href="#/new"><div class="cover add">${I.plus.replace('<svg', '<svg width="26" height="26"')}Новая книга</div></a>
         </div>
       </section>
     </main>${tabbar('shelf')}</div>`;
   const cb = $('#calb'); if (cb) cb.addEventListener('click', () => calendarDialog(null));
+  const td = $('#todays.many');
+  const dotsFit = () => { const d = $('.tdots'); if (td && d) d.hidden = td.scrollWidth <= td.clientWidth + 2; };
+  dotsFit(); addEventListener('resize', dotsFit);
+  if (td) td.addEventListener('scroll', () => { const k = Math.round(td.scrollLeft / (td.firstElementChild.offsetWidth + 12)); $$('.tdots i').forEach((d, j) => d.classList.toggle('on', j === k)); }, { passive: true });
   const rs = $('#restore');
   if (rs) rs.addEventListener('click', async () => { rs.disabled = true; try { await sync.connect(); render(); } catch (e) { toast(e.message); rs.disabled = false; } });
   const sb = $('#syncb');
@@ -236,8 +271,8 @@ async function shelf() {
 async function newBook() {
   let cover = '';
   app.innerHTML = `<div class="screen">
-    <header class="top"><a class="icon-btn" href="#/" aria-label="Назад" style="color:var(--rasp-deep)">${I.back}</a><h1>Новая книга</h1></header>
-    <main class="wrap stack" style="padding-bottom:40px">
+    <header class="top band"><a class="icon-btn" href="#/" aria-label="Назад">${I.back}</a><h1>Новая книга</h1></header><div class="scallop" aria-hidden="true"></div>
+    <main class="wrap stack" style="padding-top:16px;padding-bottom:40px">
       <form id="nf" class="stack" novalidate>
         <div class="row" style="align-items:stretch;gap:14px">
           <label class="cover add" id="cv" style="width:104px;flex:none;cursor:pointer;aspect-ratio:auto">${I.camera.replace('<svg', '<svg width="28" height="28"')}<span>Фото обложки</span>
@@ -250,9 +285,12 @@ async function newBook() {
         <label class="check"><input type="checkbox" id="adv"><span><b>Адвент-книга</b><span class="small muted" style="display:block">Каждый день — своя глава, страницы не считаем</span></span></label>
         <div class="grid2">
           <div class="field" id="pf"><label class="label" for="p">Страниц в книге</label><input id="p" inputmode="numeric" type="number" min="1" max="5000" required placeholder="288"></div>
-          <div class="field"><label class="label" for="d" id="dl">За сколько дней</label><input id="d" inputmode="numeric" type="number" min="1" max="1000" required placeholder="24"></div>
+          <div class="field" id="df" hidden><label class="label" for="d" id="dl">Сколько дней</label><input id="d" inputmode="numeric" type="number" min="1" max="1000" required placeholder="24"></div>
+          <div class="field" id="ppf"><label class="label" for="pp">Страниц за раз</label><input id="pp" inputmode="numeric" type="number" min="1" max="500" placeholder="10"></div>
           <div class="field" id="sdf" hidden><label class="label" for="sd">Начинаю с дня</label><input id="sd" inputmode="numeric" type="number" min="1" value="1"></div>
         </div>
+        ${rhythmHTML(1)}
+        <div class="field" id="finf"><label class="label" for="fin">Дочитаю примерно к</label><input id="fin" type="date"><div class="hint">Поменяй дату — страницы за раз пересчитаются, и наоборот</div></div>
         <div class="field" id="sf"><label class="label" for="s">Начинаю со страницы</label><input id="s" inputmode="numeric" type="number" min="1" value="1"><div class="hint">Если уже начала читать или в начале оглавление — укажи, с какой страницы продолжаешь.</div></div>
         <div class="hint small muted" id="sdh" hidden>Дни до этого отметятся как прочитанные. Потом любой день можно отметить или снять отметку.</div>
         <section class="band stack" style="border-radius:24px;padding:14px 16px" aria-live="polite">
@@ -268,7 +306,7 @@ async function newBook() {
   $('#adv').addEventListener('change', () => {
     const a = adv();
     $('#pf').hidden = a; $('#sf').hidden = a; $('#sdf').hidden = !a; $('#sdh').hidden = !a;
-    $('#dl').textContent = a ? 'Сколько дней' : 'За сколько дней';
+    $('#df').hidden = !a; $('#ppf').hidden = a; $('#finf').hidden = a;
     if (a && !$('#d').value) $('#d').value = 24;
     preview();
   });
@@ -281,19 +319,34 @@ async function newBook() {
       $('#pt').innerHTML = `<div style="font:400 40px/1 var(--display)">${days}</div><div style="font-size:15px;font-weight:700">${plural(days, 'день', 'дня', 'дней')} — по главе в день</div>${eaten ? `<div class="small" style="color:var(--on-rasp)">${eaten} уже ${plural(eaten, 'прочитан', 'прочитано', 'прочитано')}</div>` : ''}`;
       $('#pm').innerHTML = ''; return;
     }
-    const pages = val('p'), days = val('d'), start = val('s') || 1;
-    if (!(pages > 0 && days > 0 && start <= pages)) {
+    const pages = val('p'), start = val('s') || 1;
+    let pp = val('pp');
+    if (pages > 0 && start <= pages && !(pp > 0)) { pp = Math.min(10, pages - start + 1); $('#pp').value = pp; }
+    if (pages > 0 && pp > 0 && start <= pages && document.activeElement !== $('#fin')) {
+      const cnt = Math.ceil((pages - start + 1) / pp), end = addEvery(new Date(), rh.every, cnt - 1);
+      $('#fin').value = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`;
+    }
+    const days = pp > 0 && pages > 0 ? Math.ceil((pages - start + 1) / pp) : 0;
+    if (!(pages > 0 && pp > 0 && start <= pages)) {
       $('#pc').innerHTML = cakeSVG({ n: 12, done: 0, label: 'Торт' });
-      $('#pt').innerHTML = '<div style="font-size:15px;font-weight:700">Укажи страницы и дни</div><div class="small" style="color:var(--on-rasp)">и торт разрежется на кусочки</div>';
+      $('#pt').innerHTML = '<div style="font-size:15px;font-weight:700">Укажи страницы и как часто читаешь</div><div class="small" style="color:var(--on-rasp)">и торт разрежется на кусочки</div>';
       $('#pm').innerHTML = ''; return;
     }
-    const b = { totalPages: pages, startPage: start, days, startDate: new Date().toISOString() };
+    const b = { totalPages: pages, startPage: start, days, per: pp, every: rh.every, startDate: new Date().toISOString() };
     const { per, count } = plan(b), g = groups(b);
     $('#pc').innerHTML = cakeSVG({ n: Math.min(count, 31), done: 0, label: `Торт из ${count} кусочков` });
-    $('#pt').innerHTML = `<div style="font:400 40px/1 var(--display)">${count}</div><div style="font-size:15px;font-weight:700">${plural(count, 'кусочек', 'кусочка', 'кусочков')} по ${per} стр.</div><div class="small" style="color:var(--on-rasp)">≈ ${Math.max(5, Math.round(per * 1.7))} минут чтения в день</div>`;
+    $('#pt').innerHTML = `<div style="font:400 40px/1 var(--display)">${count}</div><div style="font-size:15px;font-weight:700">${plural(count, 'кусочек', 'кусочка', 'кусочков')} по ${per} стр. · ${everyText(rh.every)}</div><div class="small" style="color:var(--on-rasp)">≈ ${Math.max(5, Math.round(per * 1.7))} минут за раз · доешь торт ${addEvery(new Date(), rh.every, count - 1).toLocaleDateString('ru', { day: 'numeric', month: 'long' })}</div>`;
     $('#pm').innerHTML = g.length > 1 ? `<div class="small" style="color:var(--on-rasp);margin-bottom:8px">Кусочков много — торт делится на месяцы:</div><div class="months">${g.map((x) => `<div style="flex:none;width:84px;text-align:center"><div style="background:var(--rasp-deep);border-radius:12px;padding:2px">${cakeSVG({ n: x.to - x.from + 1, done: 0 })}</div><div class="small" style="font-weight:700">${esc(x.name)}</div><div class="small" style="color:var(--on-rasp)">${x.to - x.from + 1} шт.</div></div>`).join('')}</div>` : '';
   };
-  ['p', 'd', 's', 'sd'].forEach((id) => $('#' + id).addEventListener('input', preview));
+  ['p', 'd', 's', 'sd', 'pp'].forEach((id) => $('#' + id).addEventListener('input', preview));
+  const rh = rhythmBind($('#nf'), 1, preview);
+  // a finish date sets the pages per sitting
+  $('#fin').addEventListener('change', () => {
+    const pages = val('p'), start = val('s') || 1, end = new Date($('#fin').value + 'T00:00');
+    if (!(pages > 0) || isNaN(end)) return;
+    let times = 1; while (addEvery(new Date(), rh.every, times) <= end && times < 2000) times++;
+    $('#pp').value = Math.max(1, Math.ceil((pages - start + 1) / times)); preview();
+  });
   preview();
   $('#cvf').addEventListener('change', async (e) => {
     const f = e.target.files[0]; if (!f) return;
@@ -311,18 +364,48 @@ async function newBook() {
       if (from > days) return fail('День начала больше, чем дней в книге', 'sd');
       const now = Date.now(), bid = uid();
       for (let k = 1; k < from; k++) await db.put('slices', { id: `${bid}:${k}`, bookId: bid, n: k, status: 'read', skipped: true, pages: [], readAt: now });
-      await db.put('books', { id: bid, mode: 'advent', title, author: $('#a').value.trim(), days, totalPages: 0, startPage: 1, cover, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
+      await db.put('books', { id: bid, mode: 'advent', every: rh.every, title, author: $('#a').value.trim(), days, totalPages: 0, startPage: 1, cover, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
       return go('#/book/' + bid);
     }
     if (!(pages > 0)) return fail('Сколько страниц в книге?', 'p');
-    if (!(days > 0)) return fail('За сколько дней хочешь прочитать?', 'd');
+    const pp = val('pp');
+    if (!(pp > 0)) return fail('Сколько страниц читать за раз?', 'pp');
     if (start > pages) return fail('Страница начала больше, чем страниц в книге', 's');
     const now = Date.now();
-    const b = await db.put('books', { id: uid(), title, author: $('#a').value.trim(), totalPages: pages, startPage: start, days, cover, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
+    const b = await db.put('books', { id: uid(), title, author: $('#a').value.trim(), totalPages: pages, startPage: start, days: Math.ceil((pages - start + 1) / pp), per: pp, every: rh.every, cover, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
     go('#/book/' + b.id);
   });
 }
 
+function rhythmHTML(every) {
+  const kind = every === 'm' ? 'm' : every === 1 ? 'd' : every === 7 ? 'w' : 'n';
+  const c = (k, t) => `<button type="button" class="chip" data-rk="${k}" aria-pressed="${kind === k}">${t}</button>`;
+  return `<div class="field rhythm"><span class="label">Как часто читаю</span><div class="chips">${c('d', 'Каждый день')}${c('n', 'Раз в N дней')}${c('w', 'Раз в неделю')}${c('m', 'Раз в месяц')}</div>
+    <label class="rn" ${kind === 'n' ? '' : 'hidden'}>раз в <input type="number" inputmode="numeric" min="2" max="60" value="${kind === 'n' ? every : 3}" class="rnv"> <span class="rnu">${plural(kind === 'n' ? every : 3, 'день', 'дня', 'дней')}</span></label></div>`;
+}
+function rhythmBind(root, every, onChange) {
+  const st = { every };
+  const sync = () => {
+    const k = $('[data-rk][aria-pressed="true"]', root).dataset.rk, nv = Math.max(2, Math.min(60, parseInt($('.rnv', root).value, 10) || 3));
+    $('.rn', root).hidden = k !== 'n'; $('.rnu', root).textContent = plural(nv, 'день', 'дня', 'дней');
+    st.every = k === 'd' ? 1 : k === 'w' ? 7 : k === 'm' ? 'm' : nv; if (onChange) onChange(st.every);
+  };
+  $$('[data-rk]', root).forEach((bt) => bt.addEventListener('click', () => { $$('[data-rk]', root).forEach((x) => x.setAttribute('aria-pressed', x === bt)); sync(); }));
+  $('.rnv', root).addEventListener('input', sync);
+  return st;
+}
+async function rhythmDialog(b, done) {
+  const o = document.createElement('div'); o.className = 'overlay';
+  o.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="rh-t">
+    <div class="row"><h2 class="grow" id="rh-t" style="margin:0">Ритм чтения</h2><button class="icon-btn" data-x aria-label="Закрыть">${I.close}</button></div>
+    ${rhythmHTML(everyOf(b))}
+    <p class="small muted" style="margin:0">Это только подсказка: читать можно раньше или позже. Даты считаются от последнего прочитанного кусочка.</p>
+    <button class="btn dark block" id="rh-s">Сохранить</button></div>`;
+  document.body.appendChild(o);
+  const rh = rhythmBind(o, everyOf(b));
+  o.addEventListener('click', (e) => { if (e.target === o || e.target.closest('[data-x]')) o.remove(); });
+  $('#rh-s', o).addEventListener('click', async () => { const nb = await db.put('books', Object.assign({}, (await db.get('books', b.id)) || b, { every: rh.every })); o.remove(); done(nb); });
+}
 async function bookScreen(id) {
   const b = await db.get('books', id);
   if (!b) return go('#/');
@@ -339,9 +422,12 @@ async function bookScreen(id) {
       const s = st.byN.get(k);
       const isNow = k === st.cur;
       if (!showAll && !isNow && !(s && s.status === 'read') && k > st.cur + 2) continue;
-      const status = s && s.skipped ? 'Отмечен прочитанным' : isNow ? (s && s.status === 'ready' ? 'Готов к чтению' : 'Ещё не сфотографирован') : s && s.status === 'read' ? 'Съеден' : s && s.status === 'ready' ? 'Готов к чтению' : 'Впереди';
+      const status0 = s && s.skipped ? 'Отмечен прочитанным' : isNow ? (s && s.status === 'ready' ? 'Готов к чтению' : 'Ещё не сфотографирован') : s && s.status === 'read' ? 'Съеден' : s && s.status === 'ready' ? 'Готов к чтению' : 'Впереди';
       const href = s && !s.skipped && (s.status === 'ready' || s.status === 'read') ? `#/read/${id}/${k}` : `#/upload/${id}/${k}`;
-      const title = isAdvent(b) ? `${isNow ? 'Сегодня · ' : ''}День ${k}` : `${isNow ? 'Сегодня · ' : ''}${label(b, k)}`;
+      const daily = everyOf(b) === 1, due = daily ? null : dueDate(b, st, k), later = due && due > today0();
+      const pre = isNow ? (later ? 'Следующий · ' : 'Сегодня · ') : '';
+      const title = isAdvent(b) ? `${pre}День ${k}` : `${pre}${label(b, k)}`;
+      const status = due && !(s && s.status === 'read') && k >= st.cur ? (isNow ? (later ? shortDate(due) + ' · можно и раньше' : status0) : shortDate(due)) : status0;
       rows.push({ k, html: `<a class="slice-row${isNow ? ' now' : s && s.status === 'read' ? ' done' : ''}" href="${href}"><div class="n">${k}</div><div class="grow"><div style="font-weight:700">${title}</div><div class="small muted">${status}</div></div>${I.next.replace('<svg', '<svg width="20" height="20"')}</a>` });
     }
     rows.sort((x, y) => (x.k === st.cur ? -1 : y.k === st.cur ? 1 : x.k > st.cur && y.k > st.cur ? x.k - y.k : y.k - x.k));
@@ -356,13 +442,15 @@ async function bookScreen(id) {
       <div class="scallop" aria-hidden="true"></div>
       <main class="wrap stack" style="padding-top:10px;padding-bottom:40px">
         ${g.length > 1 ? `<div class="months" role="group" aria-label="Месяцы">${g.map((x, i) => `<button data-g="${i}" aria-pressed="${i === gi}">${cakeSVG({ n: x.to - x.from + 1, done: readIn(st, x) })}${esc(x.name)}</button>`).join('')}</div>` : ''}
-        <div class="stats"><div><b>${pct}%</b><span>книги</span></div><a class="stat-link" href="#/words/${b.id}" aria-label="Открыть ${words.length} ${plural(words.length, 'слово', 'слова', 'слов')} этой книги в коробке"><b>${words.length}</b><span>слов в коробке</span></a><button class="stat-link" id="cal" aria-label="Календарь чтения">${isAdvent(b) ? `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'день остался', 'дня осталось', 'дней осталось')}</span>` : `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'кусочек остался', 'кусочка осталось', 'кусочков осталось')}</span>`}</button></div>
+        <div class="stats"><div><b>${pct}%</b><span>книги</span></div><a class="stat-link" href="#/words/${b.id}" aria-label="Открыть ${words.length} ${plural(words.length, 'слово', 'слова', 'слов')} этой книги в коробке"><b>${words.length}</b><span>слов в коробке</span></a><button class="stat-link" id="cal" aria-label="Календарь чтения">${everyOf(b) !== 1 && !st.done && dueDate(b, st, st.cur) > today0() ? `<b style="font-size:20px;line-height:30px">${shortDate(dueDate(b, st, st.cur))}</b><span>следующий кусочек</span>` : isAdvent(b) ? `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'день остался', 'дня осталось', 'дней осталось')}</span>` : `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'кусочек остался', 'кусочка осталось', 'кусочков осталось')}</span>`}</button></div>
+        <button class="rhythm-link" id="rhy">Читаю ${everyText(everyOf(b))} ${I.next.replace('<svg', '<svg width="14" height="14"')}</button>
         <div class="stack" style="gap:8px">${rows.map((r) => r.html).join('')}</div>
-        ${!showAll && st.count > st.cur + 2 ? `<button class="btn ghost block" id="all">Показать все ${st.count} кусочков</button>` : ''}
+        ${!showAll && st.count > st.cur + 2 ? `<button class="btn ghost block" id="all">Показать все ${st.count} ${isAdvent(b) ? plural(st.count, 'день', 'дня', 'дней') : plural(st.count, 'кусочек', 'кусочка', 'кусочков')}</button>` : ''}
       </main></div>`;
     $$('[data-g]').forEach((bt) => bt.addEventListener('click', () => { gi = +bt.dataset.g; draw(); }));
     const all = $('#all'); if (all) all.addEventListener('click', () => { showAll = true; draw(); });
     $('#cal').addEventListener('click', () => calendarDialog(b));
+    $('#rhy').addEventListener('click', () => rhythmDialog(b, (nb) => { Object.assign(b, nb); draw(); }));
     $('#del').addEventListener('click', async () => {
       if (await confirmBox('Удалить книгу?', `«${b.title}», её страницы и слова из коробки удалятся с этого устройства${sync.state.enabled ? ' и из Google Drive' : ''}.`)) { await db.deleteBook(id); toast('Книга удалена'); go('#/'); }
     });
@@ -385,15 +473,15 @@ async function upload(id, n) {
   const draw = () => {
     const total = job.files.length, ready = job.pages.filter(Boolean).length;
     app.innerHTML = `<div class="screen">
-      <header class="top"><a class="icon-btn" href="#/book/${id}" aria-label="Назад" style="color:var(--rasp-deep)">${I.back}</a><div class="grow"><h1>${unit(b, n, true)}</h1><div class="sub">${esc(b.title)}${isAdvent(b) ? '' : ' · ' + label(b, n)}</div></div></header>
-      <main class="wrap stack" style="padding-bottom:40px">
+      <header class="top band"><a class="icon-btn" href="#/book/${id}" aria-label="Назад">${I.back}</a><div class="grow"><h1>${unit(b, n, true)}</h1><div class="sub">${esc(b.title)}${isAdvent(b) ? '' : ' · ' + label(b, n)}</div></div></header><div class="scallop" aria-hidden="true"></div>
+      <main class="wrap stack" style="padding-top:16px;padding-bottom:40px">
         ${existing && existing.skipped ? `<div class="card stack"><b>${unit(b, n, true)} отмечен прочитанным</b><span class="muted small">Ты пропустила его или прочитала без приложения. Можно снять отметку или всё-таки сфотографировать страницы.</span><button class="btn ghost block" id="unmark">Снять отметку</button></div>` : ''}
         <p style="margin:0">Сфотографируй ${isAdvent(b) ? `страницы главы дня ${n}` : `страницы ${range(b, n).from}–${range(b, n).to}`} по порядку — по одной странице на фото, ровно и при хорошем свете.</p>
         ${total ? `<div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:2px 10px"><b>Страницы</b><span class="small muted">${total} фото · нажми, чтобы переставить</span></div>
         <div class="thumbs">${job.files.map((f, i) => `<button class="thumb" data-i="${i}" aria-pressed="${job.sel === i}" aria-label="Фото ${i + 1}"><img src="${f.url}" alt=""><span class="num">${i + 1}</span>${f.done ? `<span class="ok">${I.check.replace('<svg', '<svg width="12" height="12" style="color:#fff"')}</span>` : ''}</button>`).join('')}</div>
         ${job.sel >= 0 && !job.running ? `<div class="thumb-tools"><button class="btn ghost" id="ml" aria-label="Переставить раньше">${I.left}Раньше</button><button class="btn ghost" id="mr" aria-label="Переставить позже">Позже${I.right}</button><button class="btn ghost" id="rm">${I.trash}Убрать</button></div>` : ''}` : ''}
         ${job.running ? '' : `<div class="grid2">
-          <label class="btn ghost">${I.camera}Снять<input type="file" accept="image/*" capture="environment" class="sr" id="cam"></label>
+          <label class="btn">${I.camera}Снять<input type="file" accept="image/*" capture="environment" class="sr" id="cam"></label>
           <label class="btn ghost">${I.gallery}Из галереи<input type="file" accept="image/*" multiple class="sr" id="gal"></label>
         </div>`}
         ${total ? `<section class="oven" aria-live="polite">
@@ -489,7 +577,7 @@ function ocrPhoto(photoId, title, opts = {}) {
 const wordJobs = new Map();
 const GV = 6;
 let curVer = String(GV); // rules version + the reader's notes: a change in either redoes the pages once
-const useBook = (b) => { setBookNotes(b); curVer = GV + '.' + hashStr((b && b.notes) || ''); }; // version of the breakdown rules: older pages are redone once in the background
+const useBook = (b) => { setBookNotes(b); curVer = GV + '.' + hashStr(((b && b.notes) || '') + (b && b.summary ? '|s' : '')); }; // version of the breakdown rules: older pages are redone once in the background
 function wordsPhoto(photoId, title, paragraphs, opts = {}) {
   if (wordJobs.has(photoId)) return wordJobs.get(photoId);
   const p = (async () => {
@@ -693,7 +781,8 @@ async function reader(id, n) {
       return pages[i].words;
     });
     glossWait.set(i, pr);
-    pr.catch(() => glossWait.delete(i));
+    // forget the promise once it settles: a later redo must start a new request
+    pr.then(() => { if (glossWait.get(i) === pr) glossWait.delete(i); }, () => { if (glossWait.get(i) === pr) glossWait.delete(i); });
     return pr;
   }
   // older pages (read before words were stored together): prepare only the page being read and the next one
@@ -754,11 +843,27 @@ async function reader(id, n) {
     glossFor(pos, true).then(() => { glossErr.delete(pos); markReady(); }, (e) => { glossErr.set(pos, e); markReady(); });
     markReady();
   }
+  let sumTried = false;
   async function prefetch() {
     if (needPull()) { syncBar(); markReady(); return; }
     current();
     if (pfRunning) return; pfRunning = true;
     try {
+      if (alive && !sumTried) {
+        sumTried = true;
+        try {
+          const bk = (await db.get('books', id)) || b;
+          if ((bk.sumN || 0) < n) {
+            // everything recognised up to here that the summary hasn't seen yet
+            const all = (await db.byBook('slices', id)).filter((x) => x.n > (bk.sumN || 0) && x.n <= n && x.pages).sort((x, y) => x.n - y.n);
+            const words = all.flatMap((x) => x.pages.flatMap((p) => p.paragraphs || [])).join('\n\n').split(/\s+/);
+            if (words.length > 150) {
+              const summary = await summarizeBook(words.slice(-30000).join(' '), bk.summary || '', b.title);
+              if (summary) { const nb = await db.put('books', Object.assign({}, (await db.get('books', id)) || bk, { summary, sumN: s.pages.every((p) => p.empty || (p.paragraphs && p.paragraphs.length)) ? n : n - 1 })); useBook(nb); }
+            }
+          }
+        } catch (e) { if (fatal(e)) return; }
+      }
       while (alive) {
         const ord = order();
         let i = ord.find((k) => (needsOcr(k) && !ocrErr.has(k)) || (!needsOcr(k) && !hasWords(k) && !glossErr.has(k) && !ocrErr.has(k)));
@@ -780,7 +885,7 @@ async function reader(id, n) {
           continue;
         }
         // pages explained by older rules (dictionary over context, idioms skipped): redo once, quietly
-        i = ord.find((k) => !needsOcr(k) && !s.pages[k].empty && s.pages[k].paragraphs && s.pages[k].paragraphs.length && s.pages[k].gv !== curVer && !fillErr.has(k));
+        i = ord.find((k) => !needsOcr(k) && !s.pages[k].empty && s.pages[k].paragraphs && s.pages[k].paragraphs.length && s.pages[k].gv !== curVer && k >= pos && !fillErr.has(k));
         if (i !== undefined) {
           try { await glossFor(i, false, true); } catch (e) { fillErr.add(i); if (fatal(e)) return; }
           continue;
@@ -915,7 +1020,7 @@ async function reader(id, n) {
     let data = fromGloss(si, ti) || await db.cacheGet(ck);
     const isName = /^\p{Lu}/u.test(word) && !/^I(?:['’]\p{L}+)?$/u.test(word) && sentences[si].toks.slice(0, ti).some((x) => /\p{L}/u.test(x)); // mid-sentence capital: a name, not a dictionary word (not "I", not the first word after a quote mark)
     if (!data && !opts.ask && !isName && lookup(word)) data = { phrase: word, kind: 'слово', lemma: '', lemma_ru: '', meaning: lookup(word), literal: '', grammar: '', register: '', parts: [], dict: true };
-    if (!data && glossWait.has(pos)) {
+    if (!data && glossWait.has(pos) && !hasWords(pos)) {
       const l = $('#lt'); if (l) l.textContent = 'Страница ещё разбирается, это один запрос на всю страницу…';
       try { await glossWait.get(pos); } catch {}
       data = fromGloss(si, ti);
@@ -1096,27 +1201,37 @@ async function wordsScreen(only) {
   const titles = new Map(books.map((b) => [b.id, b.title]));
   // books that have words in the box, newest first
   const bookIds = books.filter((b) => all.some((w) => w.bookId === b.id)).sort((x, y) => (y.lastOpenedAt || y.createdAt) - (x.lastOpenedAt || x.createdAt)).map((b) => b.id);
-  let kind = 'all', book = only && titles.has(only) ? only : 'all';
+  let kind = 'all', book = only && titles.has(only) ? only : 'all', chosen = null;
+  const from = book !== 'all' ? book : ''; // came from a book card: a way back to it
   const draw = () => {
     const due = all.filter((w) => (w.due || 0) <= Date.now() && (book === 'all' || w.bookId === book)).length;
     const list = all.filter((w) => (kind === 'all' || (kind === 'cool' && w.cool) || w.kind === kind || (kind === 'идиома' && w.kind === 'выражение') || (kind === 'глагол' && w.kind === 'фразовый глагол')) && (book === 'all' || w.bookId === book)).sort((a, b) => b.createdAt - a.createdAt);
     app.innerHTML = `<div class="screen">
       <header class="band" style="padding:calc(18px + var(--safe-t)) 20px 16px"><div class="wrap stack" style="padding:0;gap:12px">
+        ${from ? `<a class="back-link" href="#/book/${from}" aria-label="Назад к книге">${I.back}<span>${esc(titles.get(from))}</span></a>` : ''}
         <div class="row" style="justify-content:space-between;align-items:baseline"><h1 style="margin:0;font:400 30px/1.05 var(--display)">Коробка слов</h1><span style="color:var(--on-rasp)">${all.length} ${plural(all.length, 'слово', 'слова', 'слов')}</span></div>
         <div class="boxart" id="boxart"></div></div></header>
       <div class="scallop" aria-hidden="true"></div>
       <main class="wrap stack" style="padding-top:8px">
-        <div class="chips" role="group" aria-label="Что показать" style="align-items:center"><span class="small muted" style="font-weight:700">Что:</span>${KINDS.map(([k, l]) => `<button class="chip" data-k="${k}" aria-pressed="${kind === k}">${l}</button>`).join('')}</div>
-        ${bookIds.length ? `<div class="chips" role="group" aria-label="Книга" style="align-items:center"><span class="small muted" style="font-weight:700">Книга:</span><button class="chip" data-b="all" aria-pressed="${book === 'all'}">Все книги</button>${bookIds.map((bid) => `<button class="chip" data-b="${bid}" aria-pressed="${book === bid}">${esc(titles.get(bid) || 'Без названия')}</button>`).join('')}</div>` : ''}
-        ${kind === 'cool' && list.length ? `<button class="btn ghost block" id="shareset">${I.share}Поделиться подборкой (${list.length})</button>` : ''}
+        <div class="filters"><span class="flabel">Что</span><div class="chips" role="group" aria-label="Что показать">${KINDS.map(([k, l]) => `<button class="chip" data-k="${k}" aria-pressed="${kind === k}">${l}</button>`).join('')}</div>
+        ${bookIds.length ? `<span class="flabel">Книга</span><div class="chips" role="group" aria-label="Книга"><button class="chip" data-b="all" aria-pressed="${book === 'all'}">Все книги</button>${bookIds.map((bid) => `<button class="chip" data-b="${bid}" aria-pressed="${book === bid}">${esc(titles.get(bid) || 'Без названия')}</button>`).join('')}</div>` : ''}</div>
+        ${kind === 'cool' && list.length ? (chosen ? `<div class="pick-top"><span>Выбрано ${chosen.size} из ${list.length}</span><button class="linkish" id="pickall">${chosen.size === list.length ? 'Снять все' : 'Выбрать все'}</button></div>` : `<button class="btn ghost block" id="shareset">${I.share}Выбрать и поделиться</button>`) : ''}
         ${all.length ? `<a class="btn block big" href="#/review${book === 'all' ? '' : '/' + book}" ${due ? '' : 'aria-disabled="true" style="opacity:.5;pointer-events:none"'}>${due ? `Повторить ${due} ${plural(due, 'слово', 'слова', 'слов')}` : 'Всё повторено — загляни завтра'}</a>` : ''}
-        <div class="stack" style="gap:10px">${list.length ? list.map((w) => `<button class="word-card" data-id="${w.id}">${candySVG(hashStr(w.word || w.phrase), 36)}<div class="grow stack" style="gap:3px"><div class="row" style="justify-content:space-between;align-items:baseline;gap:4px 8px;flex-wrap:wrap"><span class="ph" lang="en">${esc(w.word || w.phrase)}${w.cool ? `<span class="cool-mark" title="Прикольное">${I.cherry}</span>` : ''}</span><span class="tag">${esc(w.kind || 'слово')}</span></div>${w.form ? `<span class="small muted">в книге: <i lang="en" style="font-family:var(--book)">${esc(w.form)}</i>${w.formMeaning ? ' — ' + esc(w.formMeaning) : ''}</span>` : ''}${!w.form && w.word && w.phrase && w.phrase.toLowerCase() !== w.word.toLowerCase() ? `<span class="small muted">в выражении <i lang="en" style="font-family:var(--book)">${esc(w.phrase)}</i></span>` : ''}<b style="font-size:15px">${esc(w.meaning)}</b><span class="ctx" lang="en">${esc(w.sentence)}</span>${books.length > 1 ? `<span class="small muted">${esc(titles.get(w.bookId) || '')}</span>` : ''}</div></button>`).join('') : `<div class="card center muted">${all.length ? 'Здесь пока пусто.' : 'Коробка пустая. Нажми на незнакомое слово в книге, а потом «В коробку» — оно появится здесь.'}</div>`}</div>
+        <div class="stack" style="gap:10px">${list.length ? list.map((w) => `<button class="word-card${chosen && chosen.has(w.id) ? ' on' : ''}" data-id="${w.id}"${chosen ? ` aria-pressed="${chosen.has(w.id)}"` : ''}>${chosen ? `<span class="ck" aria-hidden="true">${chosen.has(w.id) ? I.check : ''}</span>` : ''}${candySVG(hashStr(w.word || w.phrase), 36)}<div class="grow stack" style="gap:3px"><div class="row" style="justify-content:space-between;align-items:baseline;gap:4px 8px;flex-wrap:wrap"><span class="ph" lang="en">${esc(w.word || w.phrase)}${w.cool ? `<span class="cool-mark" title="Прикольное">${I.cherry}</span>` : ''}</span><span class="tag">${esc(w.kind || 'слово')}</span></div>${w.form ? `<span class="small muted">в книге: <i lang="en" style="font-family:var(--book)">${esc(w.form)}</i>${w.formMeaning ? ' — ' + esc(w.formMeaning) : ''}</span>` : ''}${!w.form && w.word && w.phrase && w.phrase.toLowerCase() !== w.word.toLowerCase() ? `<span class="small muted">в выражении <i lang="en" style="font-family:var(--book)">${esc(w.phrase)}</i></span>` : ''}<b style="font-size:15px">${esc(w.meaning)}</b><span class="ctx" lang="en">${esc(w.sentence)}</span>${books.length > 1 ? `<span class="small muted">${esc(titles.get(w.bookId) || '')}</span>` : ''}</div></button>`).join('') : `<div class="card center muted">${all.length ? 'Здесь пока пусто.' : 'Коробка пустая. Нажми на незнакомое слово в книге, а потом «В коробку» — оно появится здесь.'}</div>`}</div>
+        ${chosen ? `<div class="pickbar" role="toolbar"><button class="linkish" id="pickx">Отмена</button><button class="btn" id="pickgo"${chosen.size ? '' : ' disabled'}>${I.share}Поделиться${chosen.size ? ` (${chosen.size})` : ''}</button></div>` : ''}
       </main>${tabbar('words')}</div>`;
     drawBox();
-    $$('[data-k]').forEach((c) => c.addEventListener('click', () => { kind = c.dataset.k; draw(); }));
-    const ss = $('#shareset'); if (ss) ss.addEventListener('click', () => shareDialog(list));
+    $$('[data-k]').forEach((c) => c.addEventListener('click', () => { kind = c.dataset.k; chosen = null; draw(); }));
+    // pick some cool words and share just those
+    const ss = $('#shareset'); if (ss) ss.addEventListener('click', () => { chosen = new Set(); draw(); });
+    if (chosen) {
+      $('#pickall').addEventListener('click', () => { chosen = chosen.size === list.length ? new Set() : new Set(list.map((w) => w.id)); draw(); });
+      $('#pickx').addEventListener('click', () => { chosen = null; draw(); });
+      $('#pickgo').addEventListener('click', () => { const sel = list.filter((w) => chosen.has(w.id)); if (sel.length) shareDialog(sel); });
+      $$('.word-card').forEach((c) => c.addEventListener('click', () => { const id = c.dataset.id; if (chosen.has(id)) chosen.delete(id); else chosen.add(id); const y = scrollY; draw(); scrollTo(0, y); }));
+    }
     $$('[data-b]').forEach((c) => c.addEventListener('click', () => { book = c.dataset.b; history.replaceState(null, '', book === 'all' ? '#/words' : '#/words/' + book); draw(); }));
-    $$('.word-card').forEach((c) => c.addEventListener('click', () => wordDialog(all.find((w) => w.id === c.dataset.id), async () => { all.splice(all.findIndex((w) => w.id === c.dataset.id), 1); draw(); }, (r2) => { all[all.findIndex((w) => w.id === r2.id)] = r2; draw(); })));
+    if (!chosen) $$('.word-card').forEach((c) => c.addEventListener('click', () => wordDialog(all.find((w) => w.id === c.dataset.id), async () => { all.splice(all.findIndex((w) => w.id === c.dataset.id), 1); draw(); }, (r2) => { all[all.findIndex((w) => w.id === r2.id)] = r2; draw(); })));
   };
   draw();
 }
@@ -1298,8 +1413,9 @@ async function settingsScreen() {
       : `<button class="btn block" id="si">${I.cloud}Войти через Google</button>`}
     </section>` : '';
   app.innerHTML = `<div class="screen">
-    <header class="top"><h1 style="padding-left:8px">Настройки</h1></header>
-    <main class="wrap stack">
+    <header class="band" style="padding:calc(18px + var(--safe-t)) 20px 16px"><div class="wrap" style="padding:0"><h1 style="margin:0;font:400 30px/1.05 var(--display)">Настройки</h1></div></header>
+    <div class="scallop" aria-hidden="true"></div>
+    <main class="wrap stack" style="padding-top:16px">
       <section class="card stack">
         <h2>Нейросеть</h2>
         <div class="set-row"><div class="grow"><div class="label">${aiName()}${PROVIDERS[settings.provider].free ? ' · бесплатно' : ' · платно'}</div><div class="small muted">Ключ ${key ? '•••• ' + esc(key.slice(-4)) : 'не подключён'}</div></div><a class="btn ghost" href="#/key">Сменить</a></div>
@@ -1318,7 +1434,7 @@ async function settingsScreen() {
         <div class="grid2"><button class="btn ghost" id="ex">Сохранить файл</button><label class="btn ghost">Загрузить файл<input type="file" accept="application/json,.json" class="sr" id="im"></label></div>
         <button class="btn ghost block" id="wipe" style="border-color:var(--choc);color:var(--choc)">${I.trash}Удалить все данные</button>
       </section>
-      <p class="small muted center" style="margin:0 0 8px">Read&amp;Knead · фото страниц не сохраняются, только распознанный текст · <a href="privacy.html">Конфиденциальность</a></p>
+      <p class="small muted center" style="margin:0 0 8px">Read&amp;Knead · фото страниц и разбор хранятся на этом устройстве и, если вошла через Google, в твоём Google Drive · <a href="privacy.html">Конфиденциальность</a></p>
     </main>${tabbar('settings')}</div>`;
   let bkWant = '';
   app.querySelectorAll('[data-bk]').forEach((c) => c.addEventListener('click', () => {
