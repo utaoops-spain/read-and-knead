@@ -63,7 +63,8 @@ function cakeArt(o) {
   for (let k = 0; k < nc; k++) {
     const am = (k / nc) * T + (o.cherryOff || 0), q = P(am, cr0), lim = .22;
     if (done > 0 && (am < ae + lim || am > T - lim)) continue;
-    out.dollops.push({ x: f(q[0]), y: f(q[1]), r: f(R * o.dr), fill: '#FBE3EB' });
+    // in perspective the front cherries sank into the cream border: lift them, the front ones most
+    out.dollops.push({ x: f(q[0]), y: f(q[1] - R * (.02 + .07 * Math.max(0, Math.sin(am)))), r: f(R * o.dr), fill: '#FBE3EB' });
   }
   if (o.center && done === 0) { const q = P(0, 0); out.dollops.push({ x: f(q[0]), y: f(q[1]), r: f(R * o.dr), fill: '#FBE3EB' }); }
   out.dollops.sort((a, b) => a.y - b.y);

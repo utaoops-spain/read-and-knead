@@ -2,6 +2,7 @@ import { db, uid } from './db.js';
 import { lookup, DICT } from './dict.js';
 import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, summarizeBook, ocrPage, shrink, explain, translateSentence, GeminiError } from './gemini.js';
 import * as sync from './sync.js';
+import { readEpub, paginate } from './epub.js';
 import { wordText, setText, wordCard, setCard, shareImage, shareText } from './share.js';
 import { cakeSVG, layersSVG, boxSVG, candySVG } from './art.js';
 
@@ -130,8 +131,144 @@ async function nextAction(b) {
   const st = await bookState(b);
   if (st.done) return { st, label: 'Книга съедена — открыть торт', href: `#/book/${b.id}` };
   const s = st.byN.get(st.cur);
+  if (b.source === 'epub') return { st, label: 'Читать кусочек', href: `#/read/${b.id}/${st.cur}` };
+  if (isPaper(b) && !(s && s.status === 'ready')) return { st, label: 'Читать кусочек', href: `#/paper/${b.id}/${st.cur}` };
   if (s && s.status === 'ready') return { st, label: 'Читать кусочек', href: `#/read/${b.id}/${st.cur}` };
   return { st, label: 'Отрезать кусочек', sub: isAdvent(b) ? `сфотографировать главу дня ${st.cur}` : `сфотографировать ${label(b, st.cur)}`, href: `#/upload/${b.id}/${st.cur}` };
+}
+
+/* ---------- electronic book: the text is on the device (or in Drive); a slice is cut from it when opened ---------- */
+async function epubText(b) {
+  let t = await db.get('photos', 'epub:' + b.id);
+  if (!t && b.textDrive) { try { const blob = await sync.downloadPhoto(b.textDrive); if (blob) { t = { id: 'epub:' + b.id, pages: JSON.parse(await blob.text()) }; await db.put('photos', t); } } catch {} }
+  return t;
+}
+async function epubSlice(b, n) {
+  const t = await epubText(b);
+  if (!t) { toast(sync.signedIn() ? 'Текст книги не найден' : 'Текст книги на другом устройстве — войди через Google в настройках'); return null; }
+  const r = range(b, n);
+  const pages = t.pages.slice(r.from - 1, r.to).map((ps, i) => ({ number: r.from + i, paragraphs: ps, tr: [], words: [] }));
+  return db.put('slices', { id: `${b.id}:${n}`, bookId: b.id, n, status: 'ready', pages, pos: 0, createdAt: Date.now() });
+}
+
+/* ---------- paper book: she reads her own copy, the app keeps the plan, the words and the stats ---------- */
+const isPaper = (b) => b.mode === 'paper' || !!b.paper;
+async function paperScreen(id, n) {
+  n = +n;
+  const b = await db.get('books', id); if (!b) return go('#/');
+  useBook(b);
+  const { count } = plan(b), r = range(b, n), sid = `${id}:${n}`;
+  let s = (await db.get('slices', sid)) || await db.put('slices', { id: sid, bookId: id, n, status: 'paper', pages: [], looked: [], pagesRead: {}, createdAt: Date.now() });
+  db.put('books', Object.assign({}, b, { lastOpenedAt: Date.now() }));
+  let shown = null; // the breakdown on screen: { word, sentence, d }
+  const wid = (word, d) => id + ':' + hashStr(boxWord(word, d)).toString(36);
+  const readCount = () => Object.keys(s.pagesRead || {}).length;
+  const draw = async () => {
+    const box = new Set((await db.byBook('words', id)).map((w) => w.id));
+    const looked = s.looked || [];
+    app.innerHTML = `<div class="screen">
+      <header class="top band"><a class="icon-btn" href="#/book/${id}" aria-label="К книге">${I.back}</a><div class="grow"><div class="sub">${esc(b.title)} · ${unit(b, n)} из ${count}</div><h1>${isAdvent(b) ? 'День ' + n : `Стр. ${r.from}–${r.to}`}</h1></div></header>
+      <div class="scallop" aria-hidden="true"></div>
+      <main class="wrap stack" style="padding-top:16px;padding-bottom:40px">
+        <section class="card stack" style="gap:10px">
+          <label class="label" for="pw">Незнакомое слово</label>
+          <input id="pw" lang="en" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="например, bewildered" style="font-family:var(--book);font-size:20px">
+          <textarea id="ps" lang="en" rows="2" placeholder="Предложение из книги — по желанию, для точного перевода" style="font-family:var(--book)"></textarea>
+          <div class="grid2"><label class="btn ghost" style="white-space:nowrap">${I.camera}Фото строчки<input type="file" accept="image/*" capture="environment" id="pph" class="sr"></label><button class="btn" id="pgo" style="white-space:nowrap">Разобрать</button></div>
+          <div id="pline"></div>
+          <div id="pres"></div>
+        </section>
+        ${looked.length ? `<section class="stack" style="gap:8px"><div class="small muted" style="font-weight:700">Смотрела в этом кусочке</div><div class="chips">${looked.map((x, i) => `<button class="chip" data-l="${i}">${box.has(wid(x.word, x.d)) ? I.check : ''}${esc(x.word)}</button>`).join('')}</div></section>` : ''}
+        <section class="card stack" style="gap:10px">
+ ${isAdvent(b) ? '' : `<div class="small muted">${readCount() ? `Прочитано ${readCount()} из ${r.to - r.from + 1} стр. этого кусочка` : 'Читаешь в своей книге — слова добавляй сюда'}</div>`}
+          ${isAdvent(b) ? '' : `<div class="row" style="gap:8px;align-items:stretch"><input id="pto" type="number" inputmode="numeric" min="${r.from}" max="${b.totalPages}" placeholder="Дочитала до стр." style="flex:1;min-width:0"><button class="btn ghost" id="psave" style="flex:none">Записать</button></div>`}
+          <button class="btn dark block big" id="pdone">${I.check}Кусочек съеден</button>
+        </section>
+      </main></div>`;
+    const res = $('#pres');
+    const showRes = () => {
+      if (!shown) { res.innerHTML = ''; return; }
+      const { word, d } = shown, w2 = wid(word, d), inBox = box.has(w2);
+      res.innerHTML = `<div class="paper-res stack" style="gap:8px">
+        <div class="phrase" lang="en">${esc(d.phrase || word)}</div>
+        ${d.lemma && d.lemma.toLowerCase() !== String(d.phrase || word).toLowerCase() ? `<div class="lemma">от <b lang="en">${esc(d.lemma)}</b>${d.lemma_ru ? ' — ' + esc(d.lemma_ru) : ''}${d.kind ? ' · ' + esc(d.kind) : ''}</div>` : d.kind ? `<div class="lemma">${esc(d.kind)}${d.lemma_ru && d.lemma_ru !== d.meaning ? ' · ' + esc(d.lemma_ru) : ''}</div>` : ''}
+        <div class="meaning"><small>${shown.sentence ? 'Здесь значит' : 'Значит'}</small><div>${esc(d.meaning || '—')}</div></div>
+        ${d.literal ? `<div class="tip"><small>Буквально</small>${esc(d.literal)}</div>` : ''}
+        ${d.grammar ? `<div class="tip"><small>Форма</small>${esc(d.grammar)}</div>` : ''}
+        <div class="box-row"><button class="btn dark" id="pbx"${inBox ? ' disabled' : ''}>${inBox ? I.check + 'В коробке' : I.plus + 'В коробку'}</button><button class="cool-sq" id="pcool" aria-label="Прикольное слово">${I.cherryO || I.cherry}</button></div>
+      </div>`;
+      const add = async (cool) => {
+        const bw = boxWord(word, d), verb = bw !== word.toLowerCase(), cur = await db.get('words', w2);
+        const rec = cur || await db.put('words', { id: w2, bookId: id, sliceN: n, word: verb ? bw : word, form: verb ? (/\s/.test(bw) ? d.phrase || word : word) : '', formMeaning: verb ? d.meaning || '' : '', phrase: verb ? bw : d.phrase || word, kind: d.kind || 'слово', lemma: d.lemma || '', meaning: verb ? d.lemma_ru || d.meaning || '' : d.meaning || '', sentence: shown.sentence || '', data: d, level: 0, due: Date.now(), createdAt: Date.now() });
+        if (cool) await db.put('words', Object.assign({}, rec, { cool: true }));
+        box.add(w2); toast(cool ? 'Прикольное слово — в коробке' : verb ? `Положили в коробку: ${bw}` : 'Положили в коробку'); draw();
+      };
+      $('#pbx').addEventListener('click', () => add(false));
+      $('#pcool').addEventListener('click', () => add(true));
+    };
+    const ask = async (word, sentence) => {
+      word = word.trim(); sentence = sentence.trim();
+      if (!word) return toast('Впиши слово');
+      res.innerHTML = `<div class="loading"><div class="spin" aria-hidden="true"></div><span id="lt">Разбираем…</span></div>`;
+      try {
+        const d = await explain({ word, phrase: /\s/.test(word) ? word : '', sentence: sentence || word, book: b.title }, { priority: true, onWait: (sec) => { const l = $('#lt'); if (l) l.textContent = `Лимит ${aiName()}: ждём ${sec} сек…`; } });
+        shown = { word, sentence, d };
+        // remember it in this slice, newest first, one entry per word
+        const looked = [{ word, sentence, d }].concat((s.looked || []).filter((x) => x.word.toLowerCase() !== word.toLowerCase())).slice(0, 60);
+        s = await db.put('slices', Object.assign({}, (await db.get('slices', sid)) || s, { looked }));
+        await draw(); $('#pw').value = ''; $('#ps').value = '';
+      } catch (e) { res.innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; }
+    };
+    showRes();
+    $('#pgo').addEventListener('click', () => ask($('#pw').value, $('#ps').value));
+    $('#pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); ask($('#pw').value, $('#ps').value); } });
+    $$('[data-l]').forEach((c) => c.addEventListener('click', () => { shown = (s.looked || [])[+c.dataset.l]; showRes(); res.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }));
+    // a photo of a line or two: recognise it, then tap the word
+    $('#pph').addEventListener('change', async (e) => {
+      const f = e.target.files && e.target.files[0]; if (!f) return;
+      const pl = $('#pline'); pl.innerHTML = `<div class="loading"><div class="spin" aria-hidden="true"></div><span>Читаем строчку…</span></div>`;
+      try {
+        const o = await ocrPage(await fileToPart(f, 1600), b.title, { priority: true });
+        const text = (o.paragraphs || []).join(' ').trim();
+        if (!text) { pl.innerHTML = '<div class="err">Не получилось прочитать текст. Попробуй снять поближе и ровнее.</div>'; return; }
+        const sents = text.match(/[^.!?…]+[.!?…»"]*/g) || [text];
+        pl.innerHTML = `<div class="small muted">Нажми на незнакомое слово</div><div class="paper-line" lang="en">${sents.map((st, si) => st.split(/(\s+)/).map((t) => /\S/.test(t) ? `<span class="w" data-si="${si}">${esc(t)}</span>` : t).join('')).join(' ')}</div>`;
+        $$('.paper-line .w').forEach((w) => w.addEventListener('click', () => {
+          const word = w.textContent.replace(/^[^\p{L}]+|[^\p{L}]+$/gu, '');
+          $('#pw').value = word; $('#ps').value = sents[+w.dataset.si].trim();
+          $$('.paper-line .w').forEach((x) => x.classList.toggle('on', x === w));
+          ask(word, sents[+w.dataset.si]);
+        }));
+      } catch (er) { pl.innerHTML = `<div class="err">${esc(errMsg(er))}</div>`; }
+      e.target.value = '';
+    });
+    // pages: up to any page, this slice and the next ones are counted as far as she got
+    const readUpTo = async (to) => {
+      const today = dayKey(Date.now());
+      for (let k = n; k <= count; k++) {
+        const rk = range(b, k); if (rk.from > to) break;
+        const cur = (await db.get('slices', `${id}:${k}`)) || { id: `${id}:${k}`, bookId: id, n: k, status: 'paper', pages: [], looked: [], pagesRead: {}, createdAt: Date.now() };
+        const pr = Object.assign({}, cur.pagesRead || {});
+        for (let p = rk.from; p <= Math.min(to, rk.to); p++) if (!pr[p - rk.from]) pr[p - rk.from] = today;
+        const full = to >= rk.to;
+        const next = await db.put('slices', Object.assign({}, cur, { pagesRead: pr }, full ? { status: 'read', readAt: cur.readAt || Date.now() } : {}));
+        if (k === n) s = next;
+      }
+    };
+    if ($('#psave')) $('#psave').addEventListener('click', async () => {
+      const to = parseInt($('#pto').value, 10);
+      if (!(to >= r.from)) return toast(`Страница от ${r.from}`);
+      await readUpTo(Math.min(to, b.totalPages));
+      const ate = to >= r.to;
+      toast(ate ? 'Записано — кусочек съеден' : 'Записано');
+      if (ate) { sync.flush(); go('#/book/' + id); } else draw();
+    });
+    $('#pdone').addEventListener('click', async () => {
+      if (isAdvent(b)) s = await db.put('slices', Object.assign({}, (await db.get('slices', sid)) || s, { status: 'read', readAt: Date.now(), pagesRead: Object.assign({}, s.pagesRead || {}, { 0: dayKey(Date.now()) }) }));
+      else await readUpTo(r.to);
+      toast('Кусочек съеден!'); sync.flush(); go('#/book/' + id); });
+  };
+  await draw();
 }
 
 /* ---------- screens ---------- */
@@ -139,7 +276,6 @@ const KEY_STEPS = {
   gemini: `<li><div>Открой <a href="${PROVIDERS.gemini.keyUrl}" target="_blank" rel="noopener">aistudio.google.com/apikey</a> и войди своим Google-аккаунтом.</div></li><li><div>Нажми <b>Create API key</b> («Создать ключ») и скопируй его.</div></li>`,
   openai: `<li><div>Открой <a href="${PROVIDERS.openai.keyUrl}" target="_blank" rel="noopener">platform.openai.com/api-keys</a> и войди.</div></li><li><div>Пополни баланс в разделе <b>Billing</b> — подписка ChatGPT Plus сюда не входит.</div></li><li><div>Нажми <b>Create new secret key</b> и скопируй его.</div></li>`,
   anthropic: `<li><div>Открой <a href="${PROVIDERS.anthropic.keyUrl}" target="_blank" rel="noopener">console.anthropic.com</a> и войди.</div></li><li><div>Пополни баланс в разделе <b>Billing</b> — подписка Claude Pro сюда не входит.</div></li><li><div>Нажми <b>Create Key</b> и скопируй его.</div></li>`,
-  deepseek: `<li><div>Открой <a href="${PROVIDERS.deepseek.keyUrl}" target="_blank" rel="noopener">platform.deepseek.com</a> и войди.</div></li><li><div>Пополни баланс в разделе <b>Top up</b>.</div></li><li><div>Нажми <b>Create new API key</b> и скопируй его.</div></li>`
 };
 async function welcome(changing) {
   app.innerHTML = `<div class="screen">
@@ -185,6 +321,12 @@ async function welcome(changing) {
   draw();
 }
 
+const myName = () => { try { return localStorage.getItem('readknead.name') || ''; } catch { return ''; } };
+function greeting() {
+  const h = new Date().getHours();
+  const g = h < 5 ? 'Доброй ночи' : h < 12 ? 'Доброе утро' : h < 18 ? 'Добрый день' : h < 23 ? 'Добрый вечер' : 'Доброй ночи';
+  return myName() ? `${g}, ${esc(myName())}` : g;
+}
 async function shelf() {
   const books = (await db.all('books')).sort((a, b) => (b.lastOpenedAt || b.createdAt) - (a.lastOpenedAt || a.createdAt));
   // every book's next slice and when it is due: all the ones due today get a card
@@ -212,13 +354,14 @@ async function shelf() {
     </section>`;
   };
   let today = '';
+  const allDone = plans.length && plans.every((p) => p.a.st.done);
+  const todayTitle = dueNow.length ? `${dueNow.length} ${plural(dueNow.length, 'кусочек', 'кусочка', 'кусочков')} на сегодня` : allDone ? 'Все торты съедены' : 'Сегодня отдыхаем';
   if (books.length) {
     // nothing due: the nearest slice, which can be read early; with no plans at all, the last opened book
     const shown = dueNow.concat(ahead);
     if (!shown.length) shown.push(plans[0]);
     const withSub = shown.some((p) => p.a.sub);
     today = `<section class="home-sec" aria-labelledby="today-h">
-      <div class="sec-head"><h2 id="today-h" style="margin:0">${dueNow.length ? 'Сегодня читаю' : 'Сегодня отдыхаем'}</h2>${dueNow.length > 1 ? `<span class="small muted">${dueNow.length} ${plural(dueNow.length, 'кусочек', 'кусочка', 'кусочков')}</span>` : ''}</div>
       <div class="todays${shown.length > 1 ? ' many' : ''}${withSub ? '' : ' nosub'}" id="todays" data-n="${Math.min(shown.length, 3)}">${shown.map(card).join('')}</div>
       ${shown.length > 1 ? `<div class="tdots" aria-hidden="true">${shown.map((_, k) => `<i${k ? '' : ' class="on"'}></i>`).join('')}</div>` : ''}
     </section>`;
@@ -227,16 +370,17 @@ async function shelf() {
     const st = await bookState(b), pct = Math.round(st.read / st.count * 100);
     return `<a class="book" href="#/book/${b.id}">${coverHTML(b, i)}<div class="meter" role="img" aria-label="Прочитано ${pct}%"><i style="width:${pct}%"></i></div><div class="small muted">${st.done ? 'Съедена целиком' : pct + '%'}</div></a>`;
   }));
-  let week = '';
+  let week = '', streak = 0;
   if (books.length) {
-    const { pages, done, streak, max } = readingLog(await db.all('slices'));
+    const log = readingLog(await db.all('slices')), { pages, done, max } = log;
+    streak = log.streak;
     const now = new Date(), mon = new Date(now); mon.setDate(now.getDate() - ((now.getDay() + 6) % 7));
     const cells = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'].map((w, i) => {
       const d = new Date(mon); d.setDate(mon.getDate() + i); const k = dayKey(d), p = pages.get(k) || 0;
       return `<span class="wk"><small>${w}</small>${calCell(k, d.getDate(), p, done.get(k) || 0, max, now)}</span>`;
     }).join('');
     week = `<button class="card week" id="calb" aria-label="Открыть календарь чтения">
-      <div class="row" style="justify-content:space-between;align-items:baseline;gap:8px"><h2 style="margin:0">Календарь чтения</h2><span class="small muted">${streak ? `${streak} ${plural(streak, 'день', 'дня', 'дней')} подряд` : 'Сегодня ещё не читали'}</span></div>
+      <div class="row" style="justify-content:space-between;align-items:baseline;gap:8px"><h2 style="margin:0">Календарь чтения</h2><span class="small muted cal-streak">${streak ? `${streak} ${plural(streak, 'день', 'дня', 'дней')} подряд` : 'Сегодня ещё не читали'}</span></div>
       <div class="wk-row">${cells}</div></button>`;
   }
   const ss = sync.state, offline = sync.available() && ss.enabled && !sync.signedIn() && ss.status !== 'syncing';
@@ -244,9 +388,9 @@ async function shelf() {
     ? `<div class="syncbar warn" role="status"><span>${I.cloud}Не сохранено в Google Drive</span><button class="btn" id="syncb">Сохранить</button></div>`
     : offline ? `<button class="btn ghost block" id="syncb">${I.cloud}Синхронизировать с Google Drive</button>` : '';
   app.innerHTML = `<div class="screen">
-    <header class="band hero"><a class="icon-btn ring corner" href="#/settings" aria-label="Настройки">${I.gear}</a>${logo()}<p>Читаем по-английски — слой за слоем</p></header>
+    ${books.length ? `<header class="band greet"><div class="wrap home-w"><div><p>${greeting()}</p><h1 id="today-h">${todayTitle}</h1></div>${streak ? `<span class="streak">${streak} ${plural(streak, 'день', 'дня', 'дней')} подряд</span>` : ''}</div></header>` : `<header class="band hero"><a class="icon-btn ring corner" href="#/settings" aria-label="Настройки">${I.gear}</a>${logo()}<p>Читаем по-английски — слой за слоем</p></header>`}
     <div class="scallop" aria-hidden="true"></div>
-    <main class="wrap stack home" style="padding-top:16px">
+    <main class="wrap home-w stack home" style="padding-top:16px">
       ${syncChip}
       ${today || `<section class="card stack center"><h2>Добавь первую книгу</h2><p class="muted" style="margin:0">Укажи, сколько в ней страниц и за сколько дней хочешь прочитать, — и торт сам разрежется на кусочки.</p><a class="btn block" href="#/new">Новая книга</a>${sync.available() && !sync.state.enabled ? `<p class="small muted" style="margin:4px 0 0">Уже читали на другом устройстве?</p><button class="btn ghost block" id="restore">${I.cloud}Восстановить из Google Drive</button>` : ''}</section>`}
       ${week}
@@ -282,7 +426,9 @@ async function newBook() {
             <div class="field"><label class="label" for="a">Автор</label><input id="a" autocomplete="off" style="font-family:var(--book)"></div>
           </div>
         </div>
-        <label class="check"><input type="checkbox" id="adv"><span><b>Адвент-книга</b><span class="small muted" style="display:block">Каждый день — своя глава, страницы не считаем</span></span></label>
+        <div class="field" id="howf"><span class="label">Как читаю</span><div class="howseg" role="radiogroup" aria-label="Как читаю"><button type="button" class="howopt" data-how="photo" aria-checked="true" role="radio"><b>Читаю в приложении</b><span>фотографирую страницы и читаю здесь: нажимаю на любое слово и вижу перевод</span></button><button type="button" class="howopt" data-how="epub" aria-checked="false" role="radio"><b>Электронная книга</b><span>загружаю файл EPUB и читаю здесь, любое слово переводится по нажатию</span></button><button type="button" class="howopt" data-how="paper" aria-checked="false" role="radio"><b>Читаю в книге</b><span>читаю бумажную книгу, а сюда записываю незнакомые слова</span></button></div></div>
+        <div class="field" id="epf" hidden><label class="btn ghost block" style="cursor:pointer">${I.upload || I.plus}<span id="epl">Выбрать файл EPUB</span><input type="file" accept=".epub,application/epub+zip" id="epi" class="sr"></label><div class="hint" id="eph">Подойдут файлы без защиты (DRM): из бесплатных библиотек (например, Project Gutenberg, Standard Ebooks), многих магазинов или после Calibre. Книги из Kindle и Apple Books обычно защищены.</div></div>
+        <label class="check" id="advl"><input type="checkbox" id="adv"><span><b>Адвент-книга</b><span class="small muted" style="display:block">Каждый день — своя глава, страницы не считаем</span></span></label>
         <div class="grid2">
           <div class="field" id="pf"><label class="label" for="p">Страниц в книге</label><input id="p" inputmode="numeric" type="number" min="1" max="5000" required placeholder="288"></div>
           <div class="field" id="df" hidden><label class="label" for="d" id="dl">Сколько дней</label><input id="d" inputmode="numeric" type="number" min="1" max="1000" required placeholder="24"></div>
@@ -303,6 +449,27 @@ async function newBook() {
     </main></div>`;
   const val = (id) => parseInt($('#' + id).value, 10);
   const adv = () => $('#adv').checked;
+  let how = 'photo';
+  let epub = null; // { pages, title, author }
+  const howUI = () => { const e = how === 'epub'; $('#epf').hidden = !e; $('#advl').hidden = e; if (e && $('#adv').checked) { $('#adv').checked = false; $('#adv').dispatchEvent(new Event('change')); } $('#pf').hidden = e || adv(); $('#sf').hidden = e || adv(); };
+  $$('[data-how]').forEach((x) => x.addEventListener('click', () => { how = x.dataset.how; $$('[data-how]').forEach((y) => y.setAttribute('aria-checked', String(y === x))); howUI(); }));
+  // an EPUB file: title, author, cover and pages come from the file itself
+  $('#epi').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0]; if (!f) return;
+    $('#epl').textContent = 'Читаем файл…';
+    try {
+      const r = await readEpub(f), pages = paginate(r.chapters);
+      epub = { pages, title: r.title, author: r.author };
+      if (r.title && !$('#t').value.trim()) $('#t').value = r.title;
+      if (r.author && !$('#a').value.trim()) $('#a').value = r.author;
+      if (r.coverBlob && !cover) { try { cover = await imageToDataURL(r.coverBlob); $('#cv').innerHTML = `<img src="${cover}" alt="Обложка" style="width:100%;height:100%;object-fit:cover;border-radius:8px">`; $('#cv').style.padding = '0'; } catch {} }
+      $('#p').value = pages.length; $('#s').value = 1;
+      $('#epl').textContent = f.name.length > 34 ? f.name.slice(0, 31) + '…' : f.name;
+      $('#eph').innerHTML = `<span style="color:#3B6D11;font-weight:700">✓ Файл прочитан · ${r.chapters.length} ${plural(r.chapters.length, 'глава', 'главы', 'глав')} · ≈ ${pages.length} ${plural(pages.length, 'страница', 'страницы', 'страниц')}</span> (страница — около 250 слов)`;
+      preview();
+    } catch (er) { epub = null; $('#epl').textContent = 'Выбрать другой файл'; $('#eph').innerHTML = `<span style="color:var(--rasp-deep);font-weight:700">${esc(er.message || 'Не получилось прочитать файл')}</span>`; }
+    e.target.value = '';
+  });
   $('#adv').addEventListener('change', () => {
     const a = adv();
     $('#pf').hidden = a; $('#sf').hidden = a; $('#sdf').hidden = !a; $('#sdh').hidden = !a;
@@ -364,15 +531,21 @@ async function newBook() {
       if (from > days) return fail('День начала больше, чем дней в книге', 'sd');
       const now = Date.now(), bid = uid();
       for (let k = 1; k < from; k++) await db.put('slices', { id: `${bid}:${k}`, bookId: bid, n: k, status: 'read', skipped: true, pages: [], readAt: now });
-      await db.put('books', { id: bid, mode: 'advent', every: rh.every, title, author: $('#a').value.trim(), days, totalPages: 0, startPage: 1, cover, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
+      await db.put('books', { id: bid, mode: 'advent', paper: how === 'paper', every: rh.every, title, author: $('#a').value.trim(), days, totalPages: 0, startPage: 1, cover, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
       return go('#/book/' + bid);
     }
+    if (how === 'epub' && !epub) return fail('Выбери файл EPUB', 'epi');
     if (!(pages > 0)) return fail('Сколько страниц в книге?', 'p');
     const pp = val('pp');
     if (!(pp > 0)) return fail('Сколько страниц читать за раз?', 'pp');
     if (start > pages) return fail('Страница начала больше, чем страниц в книге', 's');
     const now = Date.now();
-    const b = await db.put('books', { id: uid(), title, author: $('#a').value.trim(), totalPages: pages, startPage: start, days: Math.ceil((pages - start + 1) / pp), per: pp, every: rh.every, cover, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
+    const b = await db.put('books', { id: uid(), title, author: $('#a').value.trim(), totalPages: pages, startPage: start, days: Math.ceil((pages - start + 1) / pp), per: pp, every: rh.every, cover, paper: how === 'paper', source: how === 'epub' ? 'epub' : undefined, startDate: new Date().toISOString(), createdAt: now, lastOpenedAt: now });
+    // the book's text stays on the device, and goes to Google Drive so the other device can open it too
+    if (how === 'epub') {
+      await db.put('photos', { id: 'epub:' + b.id, pages: epub.pages });
+      sync.uploadPhoto(new Blob([JSON.stringify(epub.pages)], { type: 'application/json' }), 'epub-' + b.id + '.json').then(async (driveId) => { if (driveId) { const cur = await db.get('books', b.id); if (cur) db.put('books', Object.assign({}, cur, { textDrive: driveId })); } }).catch(() => {});
+    }
     go('#/book/' + b.id);
   });
 }
@@ -393,6 +566,25 @@ function rhythmBind(root, every, onChange) {
   $$('[data-rk]', root).forEach((bt) => bt.addEventListener('click', () => { $$('[data-rk]', root).forEach((x) => x.setAttribute('aria-pressed', x === bt)); sync(); }));
   $('.rnv', root).addEventListener('input', sync);
   return st;
+}
+// switching how a book is read: photographed slices stay as they are, the next ones follow the new way
+function howDialog(b, done) {
+  const o = document.createElement('div'); o.className = 'overlay';
+  const cur = isPaper(b) ? 'paper' : 'photo';
+  o.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="hw-t">
+    <div class="row"><h2 class="grow" id="hw-t" style="margin:0">Как читаю</h2><button class="icon-btn" data-x aria-label="Закрыть">${I.close}</button></div>
+    <div class="howseg"><button type="button" class="howopt" data-how="photo" role="radio" aria-checked="${cur === 'photo'}"><b>Читаю в приложении</b><span>фотографирую страницы и читаю здесь: нажимаю на любое слово и вижу перевод</span></button><button type="button" class="howopt" data-how="paper" role="radio" aria-checked="${cur === 'paper'}"><b>Читаю в книге</b><span>читаю бумажную книгу, а сюда записываю незнакомые слова</span></button></div>
+    <p class="small muted" style="margin:0">Уже сфотографированные кусочки останутся как есть, слова в коробке тоже. По-новому пойдут следующие кусочки.</p>
+    <button class="btn dark block" id="hw-s">Сохранить</button></div>`;
+  document.body.appendChild(o);
+  let how = cur;
+  $$('[data-how]', o).forEach((x) => x.addEventListener('click', () => { how = x.dataset.how; $$('[data-how]', o).forEach((y) => y.setAttribute('aria-checked', String(y === x))); }));
+  o.addEventListener('click', (e) => { if (e.target === o || e.target.closest('[data-x]')) o.remove(); });
+  $('#hw-s', o).addEventListener('click', async () => {
+    const base = (await db.get('books', b.id)) || b;
+    const nb = await db.put('books', Object.assign({}, base, { paper: how === 'paper', mode: base.mode === 'paper' ? undefined : base.mode }));
+    o.remove(); toast(how === 'paper' ? 'Дальше — читаю в книге' : 'Дальше — читаю в приложении'); done(nb);
+  });
 }
 async function rhythmDialog(b, done) {
   const o = document.createElement('div'); o.className = 'overlay';
@@ -422,8 +614,8 @@ async function bookScreen(id) {
       const s = st.byN.get(k);
       const isNow = k === st.cur;
       if (!showAll && !isNow && !(s && s.status === 'read') && k > st.cur + 2) continue;
-      const status0 = s && s.skipped ? 'Отмечен прочитанным' : isNow ? (s && s.status === 'ready' ? 'Готов к чтению' : 'Ещё не сфотографирован') : s && s.status === 'read' ? 'Съеден' : s && s.status === 'ready' ? 'Готов к чтению' : 'Впереди';
-      const href = s && !s.skipped && (s.status === 'ready' || s.status === 'read') ? `#/read/${id}/${k}` : `#/upload/${id}/${k}`;
+      const status0 = b.source === 'epub' ? (s && s.status === 'read' ? 'Съеден' : isNow ? 'Готов к чтению' : 'Впереди') : isPaper(b) && !(s && s.status === 'ready') ? (s && s.status === 'read' ? 'Съеден' : s && Object.keys(s.pagesRead || {}).length ? `Начат · ${Object.keys(s.pagesRead).length} стр.` : isNow ? 'Читаю в книге' : 'Впереди') : s && s.skipped ? 'Отмечен прочитанным' : isNow ? (s && s.status === 'ready' ? 'Готов к чтению' : 'Ещё не сфотографирован') : s && s.status === 'read' ? 'Съеден' : s && s.status === 'ready' ? 'Готов к чтению' : 'Впереди';
+      const href = b.source === 'epub' ? `#/read/${id}/${k}` : isPaper(b) && !(s && (s.status === 'ready' || (s.status === 'read' && (s.pages || []).some((p) => p && p.paragraphs)))) ? `#/paper/${id}/${k}` : s && !s.skipped && (s.status === 'ready' || s.status === 'read') ? `#/read/${id}/${k}` : `#/upload/${id}/${k}`;
       const daily = everyOf(b) === 1, due = daily ? null : dueDate(b, st, k), later = due && due > today0();
       const pre = isNow ? (later ? 'Следующий · ' : 'Сегодня · ') : '';
       const title = isAdvent(b) ? `${pre}День ${k}` : `${pre}${label(b, k)}`;
@@ -443,7 +635,7 @@ async function bookScreen(id) {
       <main class="wrap stack" style="padding-top:10px;padding-bottom:40px">
         ${g.length > 1 ? `<div class="months" role="group" aria-label="Месяцы">${g.map((x, i) => `<button data-g="${i}" aria-pressed="${i === gi}">${cakeSVG({ n: x.to - x.from + 1, done: readIn(st, x) })}${esc(x.name)}</button>`).join('')}</div>` : ''}
         <div class="stats"><div><b>${pct}%</b><span>книги</span></div><a class="stat-link" href="#/words/${b.id}" aria-label="Открыть ${words.length} ${plural(words.length, 'слово', 'слова', 'слов')} этой книги в коробке"><b>${words.length}</b><span>слов в коробке</span></a><button class="stat-link" id="cal" aria-label="Календарь чтения">${everyOf(b) !== 1 && !st.done && dueDate(b, st, st.cur) > today0() ? `<b style="font-size:20px;line-height:30px">${shortDate(dueDate(b, st, st.cur))}</b><span>следующий кусочек</span>` : isAdvent(b) ? `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'день остался', 'дня осталось', 'дней осталось')}</span>` : `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'кусочек остался', 'кусочка осталось', 'кусочков осталось')}</span>`}</button></div>
-        <button class="rhythm-link" id="rhy">Читаю ${everyText(everyOf(b))} ${I.next.replace('<svg', '<svg width="14" height="14"')}</button>
+        <div class="row" style="justify-content:center;gap:4px 18px;flex-wrap:wrap"><button class="rhythm-link" id="rhy">Читаю ${everyText(everyOf(b))} ${I.next.replace('<svg', '<svg width="14" height="14"')}</button>${b.source === 'epub' ? '' : `<button class="rhythm-link" id="howb">${isPaper(b) ? 'Читаю в книге' : 'Читаю в приложении'} ${I.next.replace('<svg', '<svg width="14" height="14"')}</button>`}</div>
         <div class="stack" style="gap:8px">${rows.map((r) => r.html).join('')}</div>
         ${!showAll && st.count > st.cur + 2 ? `<button class="btn ghost block" id="all">Показать все ${st.count} ${isAdvent(b) ? plural(st.count, 'день', 'дня', 'дней') : plural(st.count, 'кусочек', 'кусочка', 'кусочков')}</button>` : ''}
       </main></div>`;
@@ -451,6 +643,7 @@ async function bookScreen(id) {
     const all = $('#all'); if (all) all.addEventListener('click', () => { showAll = true; draw(); });
     $('#cal').addEventListener('click', () => calendarDialog(b));
     $('#rhy').addEventListener('click', () => rhythmDialog(b, (nb) => { Object.assign(b, nb); draw(); }));
+    if ($('#howb')) $('#howb').addEventListener('click', () => howDialog(b, (nb) => { Object.assign(b, nb); draw(); }));
     $('#del').addEventListener('click', async () => {
       if (await confirmBox('Удалить книгу?', `«${b.title}», её страницы и слова из коробки удалятся с этого устройства${sync.state.enabled ? ' и из Google Drive' : ''}.`)) { await db.deleteBook(id); toast('Книга удалена'); go('#/'); }
     });
@@ -558,9 +751,11 @@ function ocrPhoto(photoId, title, opts = {}) {
         const ph = await db.get('photos', photoId);
         if (ph && ph.ocr) return resolve(ph.ocr);
         if (!ph || !ph.blob) throw new GeminiError('Фото не найдено на устройстве.', 'photo');
-        const res = await ocrPage(await fileToPart(ph.blob, 1400), title, { priority: true, onWait: opts.onWait });
+        let res = await ocrPage(await fileToPart(ph.blob, 1400), title, { priority: true, onWait: opts.onWait });
+        // nothing found is usually a failed reading (busy model, a backup AI that can't see photos): try once more, bigger
+        if (!res.paragraphs.length) res = await ocrPage(await fileToPart(ph.blob, 2000), title, { priority: true, onWait: opts.onWait, retry: true });
         const cur = (await db.get('photos', photoId)) || ph;
-        await db.put('photos', Object.assign({}, cur, { ocr: res }));
+        if (res.paragraphs.length) await db.put('photos', Object.assign({}, cur, { ocr: res }));
         resolve(res);
       } catch (e) { reject(e); } finally { ocrActive--; ocrNext(); }
     };
@@ -570,7 +765,8 @@ function ocrPhoto(photoId, title, opts = {}) {
   });
   p.bump = () => bump();
   ocrJobs.set(photoId, p);
-  p.catch(() => ocrJobs.delete(photoId));
+  // the result is kept on the photo itself: drop the job once done, so a page can be read again
+  p.then(() => ocrJobs.delete(photoId), () => ocrJobs.delete(photoId));
   return p;
 }
 
@@ -608,7 +804,8 @@ async function reader(id, n) {
   n = +n;
   const b = await db.get('books', id);
   let s = await db.get('slices', `${id}:${n}`);
-  if (!b || !s || !s.pages || !s.pages.length) return go(b ? `#/upload/${id}/${n}` : '#/');
+  if (b && b.source === 'epub' && (!s || !s.pages || !s.pages.length)) s = await epubSlice(b, n);
+  if (!b || !s || !s.pages || !s.pages.length) return go(b ? (b.source === 'epub' ? `#/book/${id}` : `#/upload/${id}/${n}`) : '#/');
   db.put('books', Object.assign({}, b, { lastOpenedAt: Date.now() }));
   let pos = Math.min(s.pos || 0, s.pages.length - 1);
   let words = await db.byBook('words', id);
@@ -687,8 +884,16 @@ async function reader(id, n) {
     if (photoUrl) { URL.revokeObjectURL(photoUrl); photoUrl = null; }
     if (!(page.paragraphs && page.paragraphs.length)) {
       const err = ocrErr.get(pos);
-      $('#page').innerHTML = `<div class="ocr-wait">${page.empty ? '<div class="ocr-note">На этой странице не нашлось текста.</div>' : err ? `<div class="ocr-note">Не получилось распознать: ${esc(errMsg(err))} <button class="btn ghost" id="ocrre">Ещё раз</button></div>` : '<div class="ocr-note"><i class="dot-spin" aria-hidden="true"></i>Распознаём страницу — обычно несколько секунд</div><div class="skel" aria-hidden="true">' + '<i></i>'.repeat(12) + '</div>'}</div>`;
+      $('#page').innerHTML = `<div class="ocr-wait">${page.empty ? `<div class="ocr-note">На этой странице не нашлось текста. Если текст там есть — <button class="btn ghost" id="ocragain">Распознать ещё раз</button></div>` : err ? `<div class="ocr-note">Не получилось распознать: ${esc(errMsg(err))} <button class="btn ghost" id="ocrre">Ещё раз</button></div>` : '<div class="ocr-note"><i class="dot-spin" aria-hidden="true"></i>Распознаём страницу — обычно несколько секунд</div><div class="skel" aria-hidden="true">' + '<i></i>'.repeat(12) + '</div>'}</div>`;
       const re = $('#ocrre'); if (re) re.addEventListener('click', () => { ocrErr.delete(pos); drawPage(); prefetch(); });
+      const ag = $('#ocragain');
+      if (ag) ag.addEventListener('click', async () => {
+        const fresh = (await db.get('slices', s.id)) || s, pages = fresh.pages.slice();
+        pages[pos] = Object.assign({}, pages[pos], { empty: false, paragraphs: [], words: [], tr: [] });
+        if (pages[pos].photo) { const ph = await db.get('photos', pages[pos].photo); if (ph) await db.put('photos', Object.assign({}, ph, { ocr: null, words: null })); }
+        s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
+        ocrWait.delete(pos); drawPage(); ocrFor(pos, true).catch((e) => { ocrErr.set(pos, e); drawPage(); });
+      });
       drawDots();
       layout();
       return;
@@ -942,7 +1147,7 @@ async function reader(id, n) {
     paragraphs.forEach((p) => { for (const m of p.matchAll(/([^\s«"“”‘’—–-])?\s+(\p{Lu}[\p{L}\p{M}]+)/gu)) { const x = m[2].toLowerCase(); if (m[1] && !/[.!?…:]/.test(m[1]) && x !== 'i' && !have.has(x)) out.add(x); } });
     return [...out];
   }
-  function fromGloss(si, ti) {
+  function fromGloss(si, ti, alone) {
     const items = hasWords(pos) ? s.pages[pos].words : null;
     if (!items) return null;
     const toks = sentences[si].toks.map(norm), t = toks[ti];
@@ -951,6 +1156,7 @@ async function reader(id, n) {
     for (const it of items) {
       const w = wordsOf(it.phrase);
       if (!w.includes(t)) continue;
+      if (w.length > 1 && alone) continue;
       if (w.length > 1 && single && !['идиома', 'сленг', 'выражение'].includes(it.kind) && !/глагол/.test(it.kind || '')) continue;
       // the phrase must occur in this sentence around the tapped word (an expression may have a word or two inside)
       if (w.length === 1) { if (t === w[0] && !best) best = { it, n: 1 }; continue; }
@@ -1017,16 +1223,16 @@ async function reader(id, n) {
     sheetIn.innerHTML = `<div class="sheet-head"><span class="label">Разбор</span><button class="icon-btn close" id="xs" aria-label="Закрыть разбор">${I.close}</button></div><div class="phrase">${esc(word)}</div><div class="loading"><div class="spin" aria-hidden="true"></div><span id="lt">Разрезаем слово на слои…</span></div>`;
     $('#xs').addEventListener('click', closeSheet);
     const ck = 'x2|' + word.toLowerCase() + '|' + sentence;
-    let data = fromGloss(si, ti) || await db.cacheGet(ck);
+    let data = fromGloss(si, ti, opts.alone) || await db.cacheGet(ck);
     const isName = /^\p{Lu}/u.test(word) && !/^I(?:['’]\p{L}+)?$/u.test(word) && sentences[si].toks.slice(0, ti).some((x) => /\p{L}/u.test(x)); // mid-sentence capital: a name, not a dictionary word (not "I", not the first word after a quote mark)
     if (!data && !opts.ask && !isName && lookup(word)) data = { phrase: word, kind: 'слово', lemma: '', lemma_ru: '', meaning: lookup(word), literal: '', grammar: '', register: '', parts: [], dict: true };
     if (!data && glossWait.has(pos) && !hasWords(pos)) {
       const l = $('#lt'); if (l) l.textContent = 'Страница ещё разбирается, это один запрос на всю страницу…';
       try { await glossWait.get(pos); } catch {}
-      data = fromGloss(si, ti);
+      data = fromGloss(si, ti, opts.alone);
     }
     // the breakdown is ready but lacks this word: just ask for it, no extra button
-    if (!data && !opts.ask && hasWords(pos)) return open(si, ti, { ask: true });
+    if (!data && !opts.ask && hasWords(pos)) return open(si, ti, { ask: true, alone: opts.alone });
     if (!data && !opts.ask) {
       if (!active || active.si !== si || active.ti !== ti) return;
       const noPage = !hasWords(pos), err = glossErr.get(pos);
@@ -1079,7 +1285,7 @@ async function reader(id, n) {
           ${d.similar ? `<div class="tip wide-only"><small>Похоже</small>${esc(d.similar)}</div>` : ''}
           <div id="trans"></div>
           <button class="btn ghost block" id="tr">Всё предложение</button>
-          ${/\s/.test(String(phrase).trim()) ? '' : `<button class="btn ghost block" id="ex">Часть выражения</button>`}
+          ${/\s/.test(String(phrase).trim()) ? `<button class="btn ghost block" id="split">Разбить на слова</button>` : `<button class="btn ghost block" id="ex">Часть выражения</button>`}
           <div class="box-row"><button class="btn dark" id="bx">${inBox ? I.check + 'В коробке' : I.plus + 'В коробку'}</button><button class="cool-sq" id="cool" aria-pressed="false" aria-label="Прикольное слово">${I.cherryO}</button></div>
           ${tipSeen('cool') ? '' : `<div class="coach" id="coach" role="note"><div><b>Прикольные слова</b><br>Нажми на вишенку, если слово тебе понравилось: оно попадёт в коробку с отметкой, а потом им можно поделиться с друзьями.</div><button class="btn ghost" id="coachok">Понятно</button></div>`}
         </div>
@@ -1114,6 +1320,16 @@ async function reader(id, n) {
       toast(r2.cool ? 'Отмечено как прикольное' : 'Отметка снята');
     });
     if ($('#ex')) $('#ex').addEventListener('click', () => pickPhrase(active.si, active.ti));
+    // back to single words: an expression the reader joined herself is removed, the AI's one just steps aside
+    if ($('#split')) $('#split').addEventListener('click', async () => {
+      const { si: a1, ti: a2 } = active;
+      if (d && d.mine) {
+        const fresh = (await db.get('slices', s.id)) || s, pages = fresh.pages.slice();
+        pages[pos] = Object.assign({}, pages[pos], { words: (pages[pos].words || []).filter((w) => !(w && w.mine && w.phrase === d.phrase)) });
+        s = await db.put('slices', Object.assign({}, fresh, { pages }));
+      }
+      open(a1, a2, { alone: true });
+    });
     $('#tr').addEventListener('click', async () => {
       const box = $('#trans'), btn = $('#tr'); btn.disabled = true;
       box.innerHTML = '<div class="loading"><div class="spin" aria-hidden="true"></div>Переводим предложение…</div>';
@@ -1258,7 +1474,30 @@ async function reader(id, n) {
 }
 
 /* word box */
-const KINDS = [['all', 'Все'], ['cool', 'Прикольные'], ['сленг', 'Сленг'], ['идиома', 'Идиомы'], ['глагол', 'Глаголы']];
+const KINDS = [['all', 'Все'], ['cool', 'Прикольные'], ['сленг', 'Сленг'], ['идиома', 'Идиомы'], ['глагол', 'Глаголы'], ['learned', 'Выученные']];
+// choosing a book for the box filter: a list that stays usable with hundreds of books
+function bookPicker(anchor, { books, all, bookIds, current }, pick) {
+  const count = new Map(); all.forEach((w) => count.set(w.bookId, (count.get(w.bookId) || 0) + 1));
+  const byId = new Map(books.map((b) => [b.id, b]));
+  const recent = bookIds.slice(0, 3), rest = bookIds.slice(3).sort((x, y) => (byId.get(x).title || '').localeCompare(byId.get(y).title || '', 'en'));
+  const n = (k) => `${k} ${plural(k, 'слово', 'слова', 'слов')}`;
+  const row = (id) => { const b = byId.get(id); return `<button class="bp-item" data-id="${id}" aria-pressed="${current === id}"><span class="bp-cov" style="background:${b.cover ? `url(${esc(b.cover)}) center/cover` : 'var(--rasp)'}"></span><span class="bp-t"><b>${esc(b.title)}</b><small>${n(count.get(id) || 0)}</small></span>${current === id ? I.check : ''}</button>`; };
+  const o = document.createElement('div'); o.className = 'overlay bp-ov';
+  o.innerHTML = `<div class="dialog bp" role="dialog" aria-modal="true" aria-label="Выбор книги">
+    ${bookIds.length > 6 ? `<input class="bp-search" type="search" placeholder="Найти книгу" aria-label="Найти книгу">` : ''}
+    <div class="bp-list">
+      <button class="bp-item" data-id="all" aria-pressed="${current === 'all'}"><span class="bp-cov all"></span><span class="bp-t"><b>Все книги</b><small>${n(all.length)}</small></span>${current === 'all' ? I.check : ''}</button>
+      ${rest.length ? `<p class="bp-h">Недавние</p>` : ''}${recent.map(row).join('')}
+      ${rest.length ? `<p class="bp-h">Все по алфавиту</p>${rest.map(row).join('')}` : ''}
+    </div></div>`;
+  document.body.appendChild(o);
+  // iPad: a small window under the chip; phone: a sheet from the bottom
+  if (innerWidth >= 700) { const r = anchor.getBoundingClientRect(), d = $('.bp', o); d.style.position = 'absolute'; d.style.left = Math.min(r.left, innerWidth - 380) + 'px'; d.style.top = (r.bottom + 8) + 'px'; o.classList.add('pop'); }
+  const close = () => o.remove();
+  o.addEventListener('click', (e) => { const it = e.target.closest('.bp-item'); if (it) { close(); pick(it.dataset.id); } else if (e.target === o) close(); });
+  const sr = $('.bp-search', o);
+  if (sr) sr.addEventListener('input', () => { const q = sr.value.trim().toLowerCase(); $$('.bp-item', o).forEach((it) => { it.hidden = !!q && it.dataset.id !== 'all' && !(byId.get(it.dataset.id).title || '').toLowerCase().includes(q); }); $$('.bp-h', o).forEach((h) => { h.hidden = !!q; }); });
+}
 async function wordsScreen(only) {
   await migrateVerbs();
   const [all, books] = await Promise.all([db.all('words'), db.all('books')]);
@@ -1268,20 +1507,22 @@ async function wordsScreen(only) {
   let kind = 'all', book = only && titles.has(only) ? only : 'all', chosen = null;
   const from = book !== 'all' ? book : ''; // came from a book card: a way back to it
   const draw = () => {
-    const due = all.filter((w) => (w.due || 0) <= Date.now() && (book === 'all' || w.bookId === book)).length;
-    const list = all.filter((w) => (kind === 'all' || (kind === 'cool' && w.cool) || w.kind === kind || (kind === 'идиома' && w.kind === 'выражение') || (kind === 'глагол' && w.kind === 'фразовый глагол')) && (book === 'all' || w.bookId === book)).sort((a, b) => b.createdAt - a.createdAt);
+    const keepX = $('.frow') ? $('.frow').scrollLeft : 0; // the chip row stays where it was scrolled to
+    const due = all.filter((w) => !w.learned && (w.due || 0) <= Date.now() && (book === 'all' || w.bookId === book) && kindMatch(w, kind)).length;
+    const nLearned = all.filter((w) => w.learned).length;
+    const list = all.filter((w) => kindMatch(w, kind) && (book === 'all' || w.bookId === book)).sort((a, b) => b.createdAt - a.createdAt);
+    const revHref = '#/review' + (kind !== 'all' ? `/${book}/${encodeURIComponent(kind)}` : book === 'all' ? '' : '/' + book);
     app.innerHTML = `<div class="screen">
       <header class="band" style="padding:calc(18px + var(--safe-t)) 20px 16px"><div class="wrap stack" style="padding:0;gap:12px">
         ${from ? `<a class="back-link" href="#/book/${from}" aria-label="Назад к книге">${I.back}<span>${esc(titles.get(from))}</span></a>` : ''}
-        <div class="row" style="justify-content:space-between;align-items:baseline"><h1 style="margin:0;font:400 30px/1.05 var(--display)">Коробка слов</h1><span style="color:var(--on-rasp)">${all.length} ${plural(all.length, 'слово', 'слова', 'слов')}</span></div>
+        <div class="row" style="justify-content:space-between;align-items:baseline"><h1 style="margin:0;font:400 30px/1.05 var(--display);white-space:nowrap">Коробка слов</h1><span class="box-count">${all.length} ${plural(all.length, 'слово', 'слова', 'слов')}${nLearned ? `<br>${nLearned} выучено` : ''}</span></div>
         <div class="boxart" id="boxart"></div></div></header>
       <div class="scallop" aria-hidden="true"></div>
       <main class="wrap stack" style="padding-top:8px">
-        <div class="filters"><span class="flabel">Что</span><div class="chips" role="group" aria-label="Что показать">${KINDS.map(([k, l]) => `<button class="chip" data-k="${k}" aria-pressed="${kind === k}">${l}</button>`).join('')}</div>
-        ${bookIds.length ? `<span class="flabel">Книга</span><div class="chips" role="group" aria-label="Книга"><button class="chip" data-b="all" aria-pressed="${book === 'all'}">Все книги</button>${bookIds.map((bid) => `<button class="chip" data-b="${bid}" aria-pressed="${book === bid}">${esc(titles.get(bid) || 'Без названия')}</button>`).join('')}</div>` : ''}</div>
+        <div class="frow" role="toolbar" aria-label="Фильтры">${bookIds.length > 1 ? `<button class="chip bookchip" id="bookpick" aria-haspopup="dialog">${esc(book === 'all' ? 'Все книги' : titles.get(book))}<span aria-hidden="true">▾</span></button>` : ''}${KINDS.map(([k, l]) => `<button class="chip" data-k="${k}" aria-pressed="${kind === k}">${l}</button>`).join('')}</div>
         ${kind === 'cool' && list.length ? (chosen ? `<div class="pick-top"><span>Выбрано ${chosen.size} из ${list.length}</span><button class="linkish" id="pickall">${chosen.size === list.length ? 'Снять все' : 'Выбрать все'}</button></div>` : `<button class="btn ghost block" id="shareset">${I.share}Выбрать и поделиться</button>`) : ''}
-        ${all.length ? `<a class="btn block big" href="#/review${book === 'all' ? '' : '/' + book}" ${due ? '' : 'aria-disabled="true" style="opacity:.5;pointer-events:none"'}>${due ? `Повторить ${due} ${plural(due, 'слово', 'слова', 'слов')}` : 'Всё повторено — загляни завтра'}</a>` : ''}
-        <div class="stack" style="gap:10px">${list.length ? list.map((w) => `<button class="word-card${chosen && chosen.has(w.id) ? ' on' : ''}" data-id="${w.id}"${chosen ? ` aria-pressed="${chosen.has(w.id)}"` : ''}>${chosen ? `<span class="ck" aria-hidden="true">${chosen.has(w.id) ? I.check : ''}</span>` : ''}${candySVG(hashStr(w.word || w.phrase), 36)}<div class="grow stack" style="gap:3px"><div class="row" style="justify-content:space-between;align-items:baseline;gap:4px 8px;flex-wrap:wrap"><span class="ph" lang="en">${esc(w.word || w.phrase)}${w.cool ? `<span class="cool-mark" title="Прикольное">${I.cherry}</span>` : ''}</span><span class="tag">${esc(w.kind || 'слово')}</span></div>${w.form ? `<span class="small muted">в книге: <i lang="en" style="font-family:var(--book)">${esc(w.form)}</i>${w.formMeaning ? ' — ' + esc(w.formMeaning) : ''}</span>` : ''}${!w.form && w.word && w.phrase && w.phrase.toLowerCase() !== w.word.toLowerCase() ? `<span class="small muted">в выражении <i lang="en" style="font-family:var(--book)">${esc(w.phrase)}</i></span>` : ''}<b style="font-size:15px">${esc(w.meaning)}</b><span class="ctx" lang="en">${esc(w.sentence)}</span>${books.length > 1 ? `<span class="small muted">${esc(titles.get(w.bookId) || '')}</span>` : ''}</div></button>`).join('') : `<div class="card center muted">${all.length ? 'Здесь пока пусто.' : 'Коробка пустая. Нажми на незнакомое слово в книге, а потом «В коробку» — оно появится здесь.'}</div>`}</div>
+        ${all.length && kind !== 'learned' ? ` <a class="btn block big" href="${revHref}" ${due ? '' : 'aria-disabled="true" style="opacity:.5;pointer-events:none"'}>${due ? `Повторить ${due} ${plural(due, 'слово', 'слова', 'слов')}` : 'Всё повторено — загляни завтра'}</a>` : ''}
+        <div class="stack" style="gap:10px">${list.length ? list.map((w) => `<button class="word-card${chosen && chosen.has(w.id) ? ' on' : ''}" data-id="${w.id}"${chosen ? ` aria-pressed="${chosen.has(w.id)}"` : ''}>${chosen ? `<span class="ck" aria-hidden="true">${chosen.has(w.id) ? I.check : ''}</span>` : ''}${candySVG(hashStr(w.word || w.phrase), 36)}<div class="grow stack" style="gap:3px"><div class="row" style="justify-content:space-between;align-items:baseline;gap:4px 8px;flex-wrap:wrap"><span class="ph" lang="en">${esc(w.word || w.phrase)}${w.cool ? `<span class="cool-mark" title="Прикольное">${I.cherry}</span>` : ''}${w.learned ? `<span class="learned-mark" title="Выучено">${I.check}</span>` : ''}</span><span class="tag">${esc(w.kind || 'слово')}</span></div>${w.form ? `<span class="small muted">в книге: <i lang="en" style="font-family:var(--book)">${esc(w.form)}</i>${w.formMeaning ? ' — ' + esc(w.formMeaning) : ''}</span>` : ''}${!w.form && w.word && w.phrase && w.phrase.toLowerCase() !== w.word.toLowerCase() ? `<span class="small muted">в выражении <i lang="en" style="font-family:var(--book)">${esc(w.phrase)}</i></span>` : ''}<b style="font-size:15px">${esc(w.meaning)}</b><span class="ctx" lang="en">${esc(w.sentence)}</span>${books.length > 1 ? `<span class="small muted">${esc(titles.get(w.bookId) || '')}</span>` : ''}</div></button>`).join('') : `<div class="card center muted">${all.length ? 'Здесь пока пусто.' : 'Коробка пустая. Нажми на незнакомое слово в книге, а потом «В коробку» — оно появится здесь.'}</div>`}</div>
         ${chosen ? `<div class="pickbar" role="toolbar"><button class="linkish" id="pickx">Отмена</button><button class="btn" id="pickgo"${chosen.size ? '' : ' disabled'}>${I.share}Поделиться${chosen.size ? ` (${chosen.size})` : ''}</button></div>` : ''}
       </main>${tabbar('words')}</div>`;
     drawBox();
@@ -1294,7 +1535,9 @@ async function wordsScreen(only) {
       $('#pickgo').addEventListener('click', () => { const sel = list.filter((w) => chosen.has(w.id)); if (sel.length) shareDialog(sel); });
       $$('.word-card').forEach((c) => c.addEventListener('click', () => { const id = c.dataset.id; if (chosen.has(id)) chosen.delete(id); else chosen.add(id); const y = scrollY; draw(); scrollTo(0, y); }));
     }
-    $$('[data-b]').forEach((c) => c.addEventListener('click', () => { book = c.dataset.b; history.replaceState(null, '', book === 'all' ? '#/words' : '#/words/' + book); draw(); }));
+    const fr = $('.frow'); if (fr) { fr.scrollLeft = keepX; const on = $('.frow [aria-pressed="true"]'); if (on) { const r = on.getBoundingClientRect(), fb = fr.getBoundingClientRect(); if (r.right > fb.right || r.left < fb.left) on.scrollIntoView({ inline: 'nearest', block: 'nearest' }); } }
+    const bp = $('#bookpick');
+    if (bp) bp.addEventListener('click', () => bookPicker(bp, { books, all, bookIds, current: book }, (id) => { book = id; chosen = null; history.replaceState(null, '', book === 'all' ? '#/words' : '#/words/' + book); draw(); }));
     if (!chosen) $$('.word-card').forEach((c) => c.addEventListener('click', () => wordDialog(all.find((w) => w.id === c.dataset.id), async () => { all.splice(all.findIndex((w) => w.id === c.dataset.id), 1); draw(); }, (r2) => { all[all.findIndex((w) => w.id === r2.id)] = r2; draw(); })));
   };
   draw();
@@ -1333,36 +1576,113 @@ function calCell(k, day, p, f, max, now) {
   const tip = [p ? `${p} ${plural(p, 'страница', 'страницы', 'страниц')}` : '', f ? 'кусочек съеден' : ''].filter(Boolean).join(', ');
   return `<span class="cal-d${k === dayKey(now) ? ' today' : ''}${k > dayKey(now) ? ' future' : ''}"${tip ? ` title="${tip}" aria-label="${day}: ${tip}"` : ''}>${lay ? `<span class="lay" aria-hidden="true">${lay}</span>` : ''}<b>${day}</b></span>`;
 }
-// b = one book, or null for all books (home screen)
+// reading statistics by week, month and year, drawn as cake: every layer is a piece of reading
+// (a book read on a day); thickness = pages; a gold top = a slice eaten that day
 async function calendarDialog(b) {
-  const slices = b ? await db.byBook('slices', b.id) : await db.all('slices');
-  const { pages, done, streak, max } = readingLog(slices);
-  const keys = [...pages.keys(), ...done.keys()].sort();
-  const today = new Date(); let cur = new Date(today.getFullYear(), today.getMonth(), 1);
-  const first = keys.length ? new Date(keys[0] + 'T00:00') : new Date((b && b.createdAt) || Date.now());
-  const min = new Date(first.getFullYear(), first.getMonth(), 1);
-  const totalSlices = [...done.values()].reduce((a, v) => a + v, 0), totalPages = [...pages.values()].reduce((a, v) => a + v, 0);
-  const o = document.createElement('div'); o.className = 'overlay';
-  const draw = () => {
-    const y = cur.getFullYear(), m = cur.getMonth(), nDays = new Date(y, m + 1, 0).getDate(), lead = (new Date(y, m, 1).getDay() + 6) % 7;
-    const monthName = cur.toLocaleDateString('ru', { month: 'long', year: 'numeric' });
-    let cells = '';
-    for (let i = 0; i < lead; i++) cells += '<span></span>';
-    for (let d = 1; d <= nDays; d++) {
-      const k = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`, p = pages.get(k) || 0, f = done.get(k) || 0;
-      cells += calCell(k, d, p, f, max, today);
+  const [slices, words, books] = await Promise.all([b ? db.byBook('slices', b.id) : db.all('slices'), db.all('words'), db.all('books')]);
+  const titles = new Map(books.map((x) => [x.id, x.title]));
+  const myWords = b ? words.filter((w) => w.bookId === b.id) : words;
+  // reading events: pages per (day, book), slices eaten per day, books finished per day
+  const ev = new Map(), eaten = new Map(), finished = new Map();
+  const addEv = (k, bid, n) => { const m = ev.get(k) || new Map(); m.set(bid, (m.get(bid) || 0) + n); ev.set(k, m); };
+  slices.forEach((s) => {
+    const pr = s.pagesRead || {};
+    if (Object.keys(pr).length) Object.values(pr).forEach((k) => addEv(k, s.bookId, 1));
+    else if (s.status === 'read' && s.readAt && !s.skipped) addEv(dayKey(s.readAt), s.bookId, (s.pages || []).length || 1);
+    if (s.status === 'read' && s.readAt && !s.skipped) eaten.set(dayKey(s.readAt), (eaten.get(dayKey(s.readAt)) || 0) + 1);
+  });
+  // older reading has no page log: a day with an eaten slice or new words still gets a thin layer
+  slices.forEach((s) => { if (s.status === 'read' && s.readAt && !s.skipped && !ev.has(dayKey(s.readAt))) addEv(dayKey(s.readAt), s.bookId, 0); });
+  myWords.forEach((w) => { const k = dayKey(w.createdAt || 0); if (w.createdAt && !ev.has(k)) addEv(k, w.bookId, 0); });
+  for (const bk of b ? [b] : books) {
+    const ss = slices.filter((s) => s.bookId === bk.id);
+    const count = bk.days || ss.length;
+    if (count && ss.filter((s) => s.status === 'read').length >= count) {
+      const last = Math.max(...ss.map((s) => s.readAt || 0)); if (last) finished.set(dayKey(last), (finished.get(dayKey(last)) || 0) + 1);
     }
-    const prevOk = cur > min, nextOk = cur < new Date(today.getFullYear(), today.getMonth(), 1);
-    o.innerHTML = `<div class="dialog cal" role="dialog" aria-modal="true" aria-labelledby="cal-t">
-      <div class="row"><div class="grow"><h2 id="cal-t" style="margin:0">Календарь чтения</h2><div class="small muted">${b ? esc(b.title) : 'Все книги'}</div></div><button class="icon-btn" data-x aria-label="Закрыть">${I.close}</button></div>
-      <div class="cal-stats"><div><b>${totalSlices}</b><span>${plural(totalSlices, 'кусочек съеден', 'кусочка съедено', 'кусочков съедено')}</span></div><div><b>${totalPages}</b><span>${plural(totalPages, 'страница', 'страницы', 'страниц')}</span></div><div><b>${streak}</b><span>${plural(streak, 'день', 'дня', 'дней')} подряд</span></div></div>
-      <div class="row cal-nav"><button class="icon-btn" id="cp" ${prevOk ? '' : 'disabled'} aria-label="Предыдущий месяц">${I.left}</button><div class="grow center cal-m">${monthName}</div><button class="icon-btn" id="cn" ${nextOk ? '' : 'disabled'} aria-label="Следующий месяц">${I.right}</button></div>
-      <div class="cal-grid">${['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'].map((w) => `<span class="cal-w">${w}</span>`).join('')}${cells}</div>
-      <div class="cal-legend"><span><i class="lg-lay" aria-hidden="true"></i>больше слоёв — больше страниц</span><span><i class="lg-cap" aria-hidden="true"></i>золотой верх — кусочек съеден</span></div>
+  }
+  const { streak } = readingLog(slices);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  let period = 'week', anchor = new Date(today), focus = null, picked = '';
+  const o = document.createElement('div'); o.className = 'overlay';
+  const pad = (n) => String(n).padStart(2, '0');
+  const keyOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  // the days of the current period, and the same span before it (for "+N")
+  const range = () => {
+    const a = new Date(anchor);
+    if (period === 'week') { const s = new Date(a); s.setDate(a.getDate() - ((a.getDay() + 6) % 7)); const e = new Date(s); e.setDate(s.getDate() + 6); return [s, e]; }
+    if (period === 'month') return [new Date(a.getFullYear(), a.getMonth(), 1), new Date(a.getFullYear(), a.getMonth() + 1, 0)];
+    return [new Date(a.getFullYear(), 0, 1), new Date(a.getFullYear(), 11, 31)];
+  };
+  const shift = (k) => { const a = new Date(anchor); if (period === 'week') a.setDate(a.getDate() + 7 * k); else if (period === 'month') a.setMonth(a.getMonth() + k, 1); else a.setFullYear(a.getFullYear() + k, 0, 1); return a; };
+  const days = (s, e) => { const out = []; for (const d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) out.push(keyOf(d)); return out; };
+  const sum = (ks) => {
+    let pages = 0, slicesN = 0, read = 0, fin = 0; const perBook = new Map();
+    ks.forEach((k) => { const m = ev.get(k); if (m) { read++; m.forEach((n, bid) => { pages += n; perBook.set(bid, (perBook.get(bid) || 0) + n); }); } slicesN += eaten.get(k) || 0; fin += finished.get(k) || 0; });
+    const set = new Set(ks), added = myWords.filter((w) => set.has(dayKey(w.createdAt || 0))).length, learned = myWords.filter((w) => w.learned && set.has(dayKey(w.learned))).length;
+    return { pages, slicesN, read, fin, added, learned, perBook };
+  };
+  const CAKE = ['st-l1', 'st-l2', 'st-l3']; // cream, pink, chocolate: the layers alternate, whatever the number of books
+  // one cake slice: layers from a list of [bookId, pages], scaled to the tallest column
+  // a layer is ~3 pages, so a long reading day is a tall striped slice, not one thick block
+  const PER = 3, nLayers = (parts) => parts.reduce((s, [, n]) => s + Math.max(1, Math.round(n / PER)), 0);
+  const slice = (parts, th, cap, label, key, cherry) => {
+    let li = 0;
+    const lay = parts.map(([bid, n]) => Array.from({ length: Math.max(1, Math.round(n / PER)) }, () => `<i class="${CAKE[li++ % 3]}${focus && focus !== bid ? ' dim' : ''}" style="height:${th}px"></i>`).join('')).join('');
+    return `<button class="st-col${picked === key ? ' on' : ''}" data-day="${key}" aria-label="${esc(label)}">${cherry ? `<span class="st-cherry" aria-hidden="true">${I.cherry}</span>` : ''}<span class="st-sl">${lay}${parts.length && cap ? '<i class="st-cap"></i>' : ''}</span><span class="st-plate"></span><span class="st-lb">${label}</span></button>`;
+  };
+  const draw = () => {
+    const [s, e] = range(), ks = days(s, e), cur = sum(ks);
+    const [ps, pe] = (() => { const keep = anchor; anchor = shift(-1); const r = range(); anchor = keep; return r; })(), prev = sum(days(ps, pe));
+    const label = period === 'week' ? `${s.getDate()} ${s.getMonth() !== e.getMonth() ? s.toLocaleDateString('ru', { month: 'short' }).replace('.', '') + ' ' : ''}– ${e.toLocaleDateString('ru', { day: 'numeric', month: 'long' })}` : period === 'month' ? s.toLocaleDateString('ru', { month: 'long', year: 'numeric' }) : String(s.getFullYear());
+    // growth only: a drop is not shown, the stats shouldn't scold
+    const nextOk = shift(1) <= today, than = { week: 'прошлой неделе', month: 'прошлому месяцу', year: 'прошлому году' }[period];
+    const up = (x, p) => (p > 0 && x > p ? `<small class="up">+${x - p} к ${than}</small>` : '');
+    const card = (n, t, extra = '') => `<div><b>${n}</b><span>${t}</span>${extra}</div>`;
+    const stats = [
+      card(cur.pages, plural(cur.pages, 'страница', 'страницы', 'страниц'), up(cur.pages, prev.pages)),
+      card(cur.slicesN, plural(cur.slicesN, 'кусочек съеден', 'кусочка съедено', 'кусочков съедено')),
+      card(cur.added, plural(cur.added, 'слово в коробку', 'слова в коробку', 'слов в коробку')),
+      period === 'year' ? card(cur.fin, plural(cur.fin, 'книга дочитана', 'книги дочитаны', 'книг дочитано')) : card(cur.read, plural(cur.read, 'день с чтением', 'дня с чтением', 'дней с чтением'))
+    ].join('');
+    let chart = '';
+    if (period === 'week') {
+      const cols = ks.map((k) => [k, [...(ev.get(k) || new Map())]]);
+      const th = Math.max(2, Math.min(9, Math.floor(110 / Math.max(1, ...cols.map(([, p]) => nLayers(p)))) - 2));
+      chart = `<div class="st-row">${cols.map(([k, p], i) => slice(p, th, eaten.has(k), ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'][i], k, finished.has(k))).join('')}</div>`;
+    } else if (period === 'month') {
+      const y = s.getFullYear(), m = s.getMonth(), lead = (s.getDay() + 6) % 7, mx = Math.max(1, ...ks.map((k) => [...(ev.get(k) || new Map()).values()].reduce((a, n) => a + n, 0)));
+      let cells = ''; for (let i = 0; i < lead; i++) cells += '<span></span>';
+      ks.forEach((k, i) => { const p = [...(ev.get(k) || new Map()).values()].reduce((a, n) => a + n, 0); cells += calCell(k, i + 1, p, eaten.get(k) || 0, mx, new Date()); });
+      chart = `<div class="cal-grid">${['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'].map((w) => `<span class="cal-w">${w}</span>`).join('')}${cells}</div>`;
+    } else {
+      const months = Array.from({ length: 12 }, (_, mi) => { const mk = days(new Date(s.getFullYear(), mi, 1), new Date(s.getFullYear(), mi + 1, 0)); const per = new Map(); mk.forEach((k) => (ev.get(k) || new Map()).forEach((n, bid) => per.set(bid, (per.get(bid) || 0) + n))); return [mk, [...per]]; });
+      const th = Math.max(1, Math.min(9, Math.floor(110 / Math.max(1, ...months.map(([, p]) => nLayers(p)))) - 2));
+      chart = `<div class="st-row year">${months.map(([mk, p], mi) => slice(p, th, mk.some((k) => eaten.has(k)), 'яфмамииасонд'[mi], 'm' + mi, mk.some((k) => finished.has(k)))).join('')}</div>`;
+    }
+    // what a tapped day (or month) held
+    let tip = '';
+    if (picked) {
+      const ks2 = picked[0] === 'm' ? days(new Date(s.getFullYear(), +picked.slice(1), 1), new Date(s.getFullYear(), +picked.slice(1) + 1, 0)) : [picked], t = sum(ks2);
+      const when = picked[0] === 'm' ? new Date(s.getFullYear(), +picked.slice(1), 1).toLocaleDateString('ru', { month: 'long' }) : shortDate(new Date(picked + 'T00:00'));
+      tip = `<div class="st-tip">${when} · ${t.read ? `${t.pages ? `${t.pages} ${plural(t.pages, 'страница', 'страницы', 'страниц')}` : 'страницы не записаны'}${b ? '' : ' · ' + [...t.perBook.keys()].map((id) => esc(titles.get(id) || '')).join(', ')}` : 'без чтения'}${t.added ? ` · +${t.added} ${plural(t.added, 'слово', 'слова', 'слов')}` : ''}</div>`;
+    }
+    const byBook = !b ? [...cur.perBook].filter(([, n]) => n > 0).sort((x, y) => y[1] - x[1]) : [];
+    const top = byBook.length ? byBook[0][1] : 1;
+    o.innerHTML = `<div class="dialog cal statsdlg" role="dialog" aria-modal="true" aria-labelledby="cal-t">
+      <div class="row"><div class="grow"><h2 id="cal-t" style="margin:0">Календарь чтения</h2><div class="small muted">${b ? esc(b.title) : 'Все книги'}${streak ? ` · ${streak} ${plural(streak, 'день', 'дня', 'дней')} подряд` : ''}</div></div><button class="icon-btn" data-x aria-label="Закрыть">${I.close}</button></div>
+      <div class="seg" role="tablist">${[['week', 'Неделя'], ['month', 'Месяц'], ['year', 'Год']].map(([k, t]) => `<button role="tab" data-p="${k}" aria-selected="${period === k}">${t}</button>`).join('')}</div>
+      <div class="row cal-nav"><button class="icon-btn" id="cp" aria-label="Раньше">${I.left}</button><div class="grow center cal-m">${label}</div><button class="icon-btn" id="cn" ${nextOk ? '' : 'disabled'} aria-label="Позже">${I.next}</button></div>
+      <div class="st-cards">${stats}</div>
+      ${chart}${tip}
+      ${byBook.length ? `<div class="st-books"><div class="small muted" style="font-weight:700">По книгам${focus ? ' · <button class="linkish" id="unfocus">показать все</button>' : ''}</div>${byBook.map(([id, n]) => `<button class="st-book${focus === id ? ' on' : ''}" data-book="${id}"><span class="t">${esc(titles.get(id) || '')}</span><span class="bar"><i style="width:${Math.round((n / top) * 100)}%"></i></span><span class="n">${n} стр.</span></button>`).join('')}</div>` : ''}
     </div>`;
-    const cp = o.querySelector('#cp'), cn = o.querySelector('#cn');
-    cp.addEventListener('click', () => { cur = new Date(y, m - 1, 1); draw(); });
-    cn.addEventListener('click', () => { cur = new Date(y, m + 1, 1); draw(); });
+    $$('[data-p]', o).forEach((x) => x.addEventListener('click', () => { period = x.dataset.p; anchor = new Date(today); picked = ''; draw(); }));
+    $('#cp', o).addEventListener('click', () => { anchor = shift(-1); picked = ''; draw(); });
+    $('#cn', o).addEventListener('click', () => { if (nextOk) { anchor = shift(1); picked = ''; draw(); } });
+    $$('.st-col', o).forEach((x) => x.addEventListener('click', () => { picked = picked === x.dataset.day ? '' : x.dataset.day; draw(); }));
+    $$('[data-book]', o).forEach((x) => x.addEventListener('click', () => { focus = focus === x.dataset.book ? null : x.dataset.book; draw(); }));
+    const uf = $('#unfocus', o); if (uf) uf.addEventListener('click', () => { focus = null; draw(); });
   };
   o.addEventListener('click', (e) => { if (e.target === o || e.target.closest('[data-x]')) o.remove(); });
   draw(); document.body.appendChild(o);
@@ -1425,11 +1745,19 @@ function wordDialog(w, onDelete, onChange) {
     ${(d.parts || []).length || d.grammar ? `<div class="layers-tbl">${(d.parts || []).map((p) => `<div><b lang="en">${esc(p.text)}</b><span>${esc(p.note || '')}</span></div>`).join('')}${d.grammar ? `<div class="note">${esc(d.grammar)}</div>` : ''}</div>` : ''}
     <div class="tip"><small>В книге</small><span lang="en" style="font-family:var(--book);font-style:italic">${esc(w.sentence)}</span></div>
     <div class="grid2"><button class="btn ghost cool-btn" data-cool aria-pressed="${!!w.cool}">${I.cherry}${w.cool ? 'Прикольное ✓' : 'Прикольное'}</button><button class="btn ghost" data-share>${I.share}Поделиться</button></div>
+    <button class="btn ghost block" data-learn>${w.learned ? 'Вернуть в повторение' : `${I.check}Я это знаю`}</button>
     <button class="btn ghost block" data-del>${I.trash}Убрать из коробки</button></div>`;
   o.addEventListener('click', async (e) => {
     if (e.target === o || e.target.closest('[data-x]')) o.remove();
     if (e.target.closest('[data-del]')) { await db.remove('words', w.id, w.bookId); o.remove(); toast('Убрано из коробки'); onDelete(); }
     if (e.target.closest('[data-share]')) shareDialog(w);
+    const lb = e.target.closest('[data-learn]');
+    if (lb) {
+      w = await db.put('words', Object.assign({}, w, w.learned ? { learned: 0, level: 0, due: 0 } : { learned: Date.now() }));
+      lb.innerHTML = w.learned ? 'Вернуть в повторение' : `${I.check}Я это знаю`;
+      toast(w.learned ? 'Выучено — в повторение не попадёт' : 'Снова в повторении');
+      if (onChange) onChange(w);
+    }
     const cb = e.target.closest('[data-cool]');
     if (cb) {
       w = await db.put('words', Object.assign({}, w, { cool: !w.cool }));
@@ -1441,8 +1769,12 @@ function wordDialog(w, onDelete, onChange) {
 }
 
 const STEPS = [1, 3, 7, 14, 30, 60];
-async function review(only) {
-  const due = (await db.all('words')).filter((w) => (w.due || 0) <= Date.now() && (!only || w.bookId === only)).sort(() => Math.random() - .5).slice(0, 20);
+// the box filters: which words a filter chip keeps
+const kindMatch = (w, kind) => !kind || kind === 'all' || (kind === 'learned' && !!w.learned) || (kind === 'cool' && w.cool) || w.kind === kind || (kind === 'идиома' && w.kind === 'выражение') || (kind === 'глагол' && w.kind === 'фразовый глагол');
+async function review(only, kind) {
+  if (only === 'all') only = '';
+  kind = kind ? decodeURIComponent(kind) : 'all';
+  const due = (await db.all('words')).filter((w) => !w.learned && (w.due || 0) <= Date.now() && (!only || w.bookId === only) && kindMatch(w, kind)).sort(() => Math.random() - .5).slice(0, 20);
   let i = 0, shown = false, good = 0;
   const draw = () => {
     if (i >= due.length) {
@@ -1456,12 +1788,13 @@ async function review(only) {
       <main class="wrap stack">
         <div class="flash"><div class="phrase" lang="en">${esc(w.word || w.phrase)}</div><div class="ctx" lang="en" style="font-size:16px">${ctx}</div>
           ${shown ? `<div class="meaning" style="text-align:left"><small>Значит</small><div>${esc(w.meaning)}</div></div>${w.lemma ? `<div class="lemma">от <b lang="en">${esc(w.lemma)}</b></div>` : ''}` : ''}</div>
-        ${shown ? `<div class="grid2"><button class="btn ghost big" id="no">Ещё не помню</button><button class="btn big" id="yes">Помню</button></div>` : `<button class="btn block big dark" id="show">Показать перевод</button>`}
+        ${shown ? `<div class="grid2"><button class="btn ghost big" id="no">Ещё не помню</button><button class="btn big" id="yes">Помню</button></div><button class="linkish" id="known" style="align-self:center">Уже знаю — больше не повторять</button>` : `<button class="btn block big dark" id="show">Показать перевод</button>`}
       </main></div>`;
     if (!shown) $('#show').addEventListener('click', () => { shown = true; draw(); });
     else {
-      $('#no').addEventListener('click', async () => { await db.put('words', Object.assign({}, w, { level: 0, due: Date.now() + 10 * 60e3 })); i++; shown = false; draw(); });
-      $('#yes').addEventListener('click', async () => { const lv = Math.min((w.level || 0) + 1, STEPS.length); await db.put('words', Object.assign({}, w, { level: lv, due: Date.now() + STEPS[lv - 1] * 864e5 })); good++; i++; shown = false; draw(); });
+      $('#no').addEventListener('click', async () => { await db.put('words', Object.assign({}, w, { level: 0, learned: 0, due: Date.now() + 10 * 60e3 })); i++; shown = false; draw(); });
+      $('#known').addEventListener('click', async () => { await db.put('words', Object.assign({}, w, { learned: Date.now() })); good++; i++; shown = false; toast('Выучено — слово остаётся в коробке'); draw(); });
+      $('#yes').addEventListener('click', async () => { const lv = Math.min((w.level || 0) + 1, STEPS.length); await db.put('words', Object.assign({}, w, { level: lv, learned: lv >= 6 ? Date.now() : 0, due: Date.now() + STEPS[lv - 1] * 864e5 })); good++; i++; shown = false; draw(); });
     }
   };
   draw();
@@ -1481,13 +1814,18 @@ async function settingsScreen() {
     <div class="scallop" aria-hidden="true"></div>
     <main class="wrap stack" style="padding-top:16px">
       <section class="card stack">
+        <h2>Как тебя зовут</h2>
+        <input id="myname" autocomplete="given-name" placeholder="Имя для приветствия" value="${esc(myName())}" aria-label="Имя">
+        <p class="small muted" style="margin:0">Для «Добрый вечер, …» на полке. ${sync.available() ? 'Если войти через Google, имя подставится само.' : ''}</p>
+      </section>
+      <section class="card stack">
         <h2>Нейросеть</h2>
         <div class="set-row"><div class="grow"><div class="label">${aiName()}${PROVIDERS[settings.provider].free ? ' · бесплатно' : ' · платно'}</div><div class="small muted">Ключ ${key ? '•••• ' + esc(key.slice(-4)) : 'не подключён'}</div></div><a class="btn ghost" href="#/key">Сменить</a></div>
         <div class="set-row"><div class="grow"><div class="label">Модель</div><div class="small muted">${esc((settings.model || 'выберется сама').replace('models/', ''))}</div></div><button class="btn ghost" id="rm">Обновить</button></div>
       ${settings.provider === 'gemini' ? `<div class="stack" style="gap:8px;padding-top:4px">
           <div class="label">Если лимит Gemini закончится</div>
           <div class="small muted">Приложение само переключится на запасную платную нейросеть, а на следующий день вернётся к бесплатной.</div>
-          <div class="chips" role="radiogroup" aria-label="Запасная нейросеть">${['', 'openai', 'anthropic', 'deepseek'].map((k) => `<button type="button" class="chip" role="radio" aria-checked="${settings.backup === k}" data-bk="${k}">${k ? PROVIDERS[k].name : 'Нет'}</button>`).join('')}</div>
+          <div class="chips" role="radiogroup" aria-label="Запасная нейросеть">${['', 'openai', 'anthropic'].map((k) => `<button type="button" class="chip" role="radio" aria-checked="${settings.backup === k}" data-bk="${k}">${k ? PROVIDERS[k].name : 'Нет'}</button>`).join('')}</div>
           <form id="bkf" class="stack" hidden autocomplete="off"><p class="small muted" id="bkinfo" style="margin:0"></p><ol class="steps" id="bksteps"></ol><div class="field"><label class="label" for="bkey" id="bkl">Ключ</label><input id="bkey" autocapitalize="off" spellcheck="false" required></div><div id="bkerr" class="err" hidden></div><button class="btn block" id="bkgo">Проверить ключ</button></form>
         </div>` : ''}
       </section>
@@ -1517,6 +1855,7 @@ async function settingsScreen() {
     try { const m = await pickModel(key, bkWant); settings.setFor(bkWant, key, m); settings.backup = bkWant; toast(`Запасная: ${PROVIDERS[bkWant].name}`); settingsScreen(); }
     catch (err) { er.textContent = errMsg(err); er.hidden = false; btn.disabled = false; btn.textContent = 'Проверить ключ'; }
   });
+  $('#myname').addEventListener('change', (e) => { const v = e.target.value.trim(); localStorage.setItem('readknead.name', v); localStorage.setItem('readknead.nameSet', '1'); toast(v ? 'Привет, ' + v + '!' : 'Имя убрано'); });
   $('#rm').addEventListener('click', async () => { try { settings.model = await pickModel(settings.key); toast('Модель: ' + settings.model.replace('models/', '')); settingsScreen(); } catch (e) { toast(errMsg(e)); } });
   $('#ex').addEventListener('click', async () => {
     const blob = new Blob([JSON.stringify(await db.snapshot())], { type: 'application/json' });
@@ -1551,8 +1890,9 @@ async function render() {
     else if (a === 'book' && b) await bookScreen(b);
     else if (a === 'upload' && b && c) await upload(b, c);
     else if (a === 'read' && b && c) await reader(b, c);
+    else if (a === 'paper' && b && c) await paperScreen(b, c);
     else if (a === 'words') await wordsScreen(b);
-    else if (a === 'review') await review(b);
+    else if (a === 'review') await review(b, c);
     else if (a === 'settings') await settingsScreen();
     else go('#/');
   } catch (e) {

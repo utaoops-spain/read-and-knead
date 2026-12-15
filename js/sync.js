@@ -4,6 +4,7 @@ import { GOOGLE_CLIENT_ID } from './config.js';
 import { db } from './db.js';
 
 const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+const SCOPES = SCOPE + ' profile'; // profile: only the first name, for the greeting
 const FILE = 'readknead-data.json';
 const LS = 'readknead.googleSync';
 let token = null, tokenExp = 0, tokenClient = null, fileId = null, timer = null, busy = false;
@@ -34,11 +35,12 @@ function getToken(prompt) {
   return new Promise((resolve, reject) => {
     tokenClient = window.google.accounts.oauth2.initTokenClient({
       client_id: GOOGLE_CLIENT_ID,
-      scope: SCOPE,
+      scope: SCOPES,
       callback: (r) => {
         if (r.error) return reject(new Error(r.error === 'access_denied' ? 'Доступ не разрешён' : 'Вход не удался'));
         if (!window.google.accounts.oauth2.hasGrantedAllScopes(r, SCOPE)) return reject(new Error('Нужно разрешить доступ к папке приложения в Google Drive'));
         token = r.access_token; tokenExp = Date.now() + (r.expires_in - 60) * 1000; resolve();
+        fillName();
       },
       error_callback: (e) => reject(new Error(e && e.type === 'popup_closed' ? 'Окно входа закрыто' : 'Вход не удался'))
     });
@@ -47,6 +49,16 @@ function getToken(prompt) {
 }
 
 const hasToken = () => token && Date.now() < tokenExp;
+// the greeting's name from the Google account, unless the reader typed her own
+async function fillName() {
+  try {
+    if (localStorage.getItem('readknead.nameSet')) return;
+    const r = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + token } });
+    if (!r.ok) return;
+    const u = await r.json(), n = (u.given_name || (u.name || '').split(' ')[0] || '').trim();
+    if (n) localStorage.setItem('readknead.name', n);
+  } catch {}
+}
 
 async function api(url, opts = {}) {
   const res = await fetch(url, Object.assign({}, opts, { headers: Object.assign({ Authorization: 'Bearer ' + token }, opts.headers || {}) }));

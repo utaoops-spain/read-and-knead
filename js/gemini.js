@@ -7,8 +7,7 @@ const LS_MODEL = 'readknead.geminiModel';
 export const PROVIDERS = {
   gemini: { name: 'Gemini', company: 'Google', free: true, keyUrl: 'https://aistudio.google.com/apikey', keyHint: 'AQ.…' },
   openai: { name: 'ChatGPT', company: 'OpenAI', keyUrl: 'https://platform.openai.com/api-keys', keyHint: 'sk-…' },
-  anthropic: { name: 'Claude', company: 'Anthropic', keyUrl: 'https://console.anthropic.com/settings/keys', keyHint: 'sk-ant-…' },
-  deepseek: { name: 'DeepSeek', company: 'DeepSeek', keyUrl: 'https://platform.deepseek.com/api_keys', keyHint: 'sk-…' }
+  anthropic: { name: 'Claude', company: 'Anthropic', keyUrl: 'https://console.anthropic.com/settings/keys', keyHint: 'sk-ant-…' }
 };
 const ls = {
   get(k) { try { return localStorage.getItem(k) || ''; } catch { return ''; } },
@@ -343,7 +342,7 @@ export async function ocrPage(imagePart, book, opts) {
   const t = await call([{ text: `${intro(book)}
 На фото — страница книги. Перепиши текст точно: без перевода и исправлений, без колонтитулов и номера страницы, слова с переносом через дефис склей, сохрани абзацы и диалоговые тире. Подписи к картинкам и текст в рамочках — отдельными абзацами в том месте, где они стоят.
 Верни JSON: {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац", ...]}
-Если на фото нет страницы книги — верни пустой список.` }, imagePart], Object.assign({ timeout: 90000, think: 'minimal' }, opts));
+Если на фото нет страницы книги — верни пустой список.${opts && opts.retry ? '\nВнимательно: если на фото есть хоть какой-то текст книги, перепиши его, даже если фото нечёткое или под углом.' : ''}` }, imagePart], Object.assign({ timeout: 90000, think: 'minimal' }, opts));
   return { number: t && t.number, paragraphs: ((t && t.paragraphs) || []).map((x) => String(x).trim()).filter(Boolean) };
 }
 export async function shrink(file, maxSide = 1600) {
@@ -373,7 +372,7 @@ export async function readPage(imagePart, book, opts) {
 1) Перепиши текст страницы точно: без перевода, без исправлений. Без колонтитулов и номера страницы. Слова с переносом через дефис в конце строки склей. Сохрани абзацы и диалоговые тире.
 2) Разбери слова страницы.
 
-${wordsRules(ps.join(' '))}
+${wordsRules('')}
 
 Верни JSON:
 {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац по-английски", ...],
@@ -404,7 +403,7 @@ ${around(opts.context, paragraphs, ps)}${SENSE}
 ${ps.join('\n\n')}
 """
 
-${wordsRules(paragraphs.join(' '))}
+${wordsRules(ps.join(' '))}
 
 Верни JSON:
 {${WORDS_SPEC}}` }], Object.assign({ timeout: 150000, think: 'minimal' }, opts));
@@ -461,10 +460,9 @@ ${paragraphs.map((p, i) => `[${i + 1}] ${p}`).join('\n\n')}
   return tr;
 }
 
-/* ---------- paid providers: ChatGPT, Claude, DeepSeek (user's own key, straight from the browser) ---------- */
+/* ---------- paid providers: ChatGPT, Claude (user's own key, straight from the browser) ---------- */
 const ENDPOINT = {
   openai: { chat: 'https://api.openai.com/v1/chat/completions', models: 'https://api.openai.com/v1/models' },
-  deepseek: { chat: 'https://api.deepseek.com/chat/completions', models: 'https://api.deepseek.com/models' },
   anthropic: { chat: 'https://api.anthropic.com/v1/messages', models: 'https://api.anthropic.com/v1/models?limit=100' }
 };
 function headersFor(p, key) {
@@ -489,7 +487,7 @@ async function pickOther(key, p) {
     const h = ids.filter((id) => /haiku/.test(id)).sort((a, b) => num(b.replace(/^\D+/, '')) - num(a.replace(/^\D+/, '')));
     return h[0] || 'claude-haiku-5-5';
   }
-  return ids.find((id) => id === 'deepseek-flash') || ids.find((id) => /flash/.test(id)) || 'deepseek-flash';
+  return ids[0] || '';
 }
 
 async function callOther(parts, { onWait, json, timeout, think }, p = settings.provider) {
@@ -512,7 +510,6 @@ async function callOther(parts, { onWait, json, timeout, think }, p = settings.p
         ...imgs.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime_type};base64,${i.data}` } }))] }] };
       if (json) body.response_format = { type: 'json_object' };
       if (extra && p === 'openai' && /^(gpt-5|o\d)/.test(M.model)) body.reasoning_effort = think === 'minimal' ? 'minimal' : 'low';
-      if (extra && p === 'deepseek') body.max_tokens = 16000;
     }
     let res;
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeout);
