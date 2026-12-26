@@ -343,7 +343,7 @@ async function shelf() {
       <div class="today">
         <div class="cake">${cakeSVG({ n: grp.to - grp.from + 1, done: readIn(a.st, grp), label: `Торт книги: съедено ${a.st.read} из ${a.st.count}` })}</div>
         <div class="stack" style="gap:3px">
-          <div class="t">${esc(b.title)}</div>
+          <a class="t" href="#/book/${b.id}">${esc(b.title)}</a>
           ${b.author ? `<div style="font:italic 14px var(--book);color:var(--muted)">${esc(b.author)}</div>` : ''}
           <div style="margin-top:6px">${a.st.done ? 'Все кусочки съедены' : `${unit(b, a.st.cur, true)} из ${a.st.count}`}</div>
           ${a.st.done || isAdvent(b) ? '' : `<div class="small muted">${label(b, a.st.cur)}</div>`}
