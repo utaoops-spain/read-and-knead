@@ -19,7 +19,7 @@ export const settings = {
   get provider() { const p = ls.get('readknead.provider'); return PROVIDERS[p] ? p : 'gemini'; },
   set provider(v) { ls.set('readknead.provider', v); },
   get key() { return ls.get(keyName(this.provider)); },
-  set key(v) { ls.set(keyName(this.provider), v); },
+  set key(v) { if (this.provider === 'gemini' && v !== this.key) ls.set('readknead.geminiOut', ''); ls.set(keyName(this.provider), v); }, // a new key has its own daily limit
   get model() { return ls.get(modelName(this.provider)); },
   set model(v) { ls.set(modelName(this.provider), v); },
   keyFor(p) { return ls.get(keyName(p)); },
@@ -77,7 +77,7 @@ export async function pickModel(key, provider = settings.provider) {
 // One request at a time; waits and retries when the free limit is hit.
 // Gemini's free day resets at midnight Pacific time; once it's over, go straight to the backup AI
 const ptDay = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
-const geminiOut = () => ls.get('readknead.geminiOut') === ptDay();
+export const geminiOut = () => ls.get('readknead.geminiOut') === ptDay();
 // which AI actually answers right now
 export function activeProvider() { return settings.provider === 'gemini' && geminiOut() && settings.backup ? settings.backup : settings.provider; }
 export const activeName = () => PROVIDERS[activeProvider()].name;
@@ -110,12 +110,15 @@ export function lenientJSON(text) {
 const waiting = []; let busy = 0;
 function pump() { while (busy < 3 && waiting.length) { busy++; waiting.shift()(); } }
 let thinkOk = true, minimalOk = true;
-export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 120000, think = 'low', priority = false } = {}) {
+export function call(parts, { onWait, json = true, temperature = 0.2, timeout = 120000, think = 'low', priority = false, free = false } = {}) {
   const run = async () => {
     if (settings.provider !== 'gemini') return callOther(parts, { onWait, json, timeout, think });
+    // free: work nobody is waiting for never goes to the paid backup
+    if (free && geminiOut()) throw new GeminiError('Дневной бесплатный лимит Gemini закончился.', 'daily');
     if (geminiOut() && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
     try { return await callGemini(); } catch (e) {
       if (e && e.kind === 'daily') ls.set('readknead.geminiOut', ptDay());
+      if (free) throw e;
       if (e && e.kind === 'daily' && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
       if (e && e.kind === 'busy' && settings.backup) return callOther(parts, { onWait, json, timeout, think }, settings.backup);
       throw e;
@@ -334,12 +337,13 @@ function expand(res) {
 }
 // what the reader knows about the book: her own notes and terms collected while reading
 let bookNotes = '';
-export function setBookNotes(b) { bookNotes = b ? [b.summary ? 'Краткое содержание прочитанного: ' + b.summary : '', b.notes ? 'Заметки читателя (это точно верно, опирайся на них): ' + b.notes : '', b.gloss && b.gloss.length ? 'Слова и выражения этой книги, которые уже встречались:\n' + b.gloss.join('\n') : ''].filter(Boolean).join('\n') : ''; }
-const intro = (book) => `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.${bookNotes ? `\nО книге:\n${bookNotes}\nТермины и выражения из этого списка переводи именно так, как в нём сказано.` : ''}`;
+export const notesOf = (b) => (b ? [b.summary ? 'Краткое содержание прочитанного: ' + b.summary : '', b.notes ? 'Заметки читателя (это точно верно, опирайся на них): ' + b.notes : '', b.gloss && b.gloss.length ? 'Слова и выражения этой книги, которые уже встречались:\n' + b.gloss.join('\n') : ''].filter(Boolean).join('\n') : '');
+export function setBookNotes(b) { bookNotes = notesOf(b); }
+const intro = (book, notes = bookNotes) => `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.${notes ? `\nО книге:\n${notes}\nТермины и выражения из этого списка переводи именно так, как в нём сказано.` : ''}`;
 
 // photo → just the text (short answer, fast)
-export async function ocrPage(imagePart, book, opts) {
-  const t = await call([{ text: `${intro(book)}
+export async function ocrPage(imagePart, book, opts = {}) {
+  const t = await call([{ text: `${intro(book, opts.notes)}
 На фото — страница книги. Перепиши текст точно: без перевода и исправлений, без колонтитулов и номера страницы, слова с переносом через дефис склей, сохрани абзацы и диалоговые тире. Подписи к картинкам и текст в рамочках — отдельными абзацами в том месте, где они стоят.
 Верни JSON: {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац", ...]}
 Если на фото нет страницы книги — верни пустой список.${opts && opts.retry ? '\nВнимательно: если на фото есть хоть какой-то текст книги, перепиши его, даже если фото нечёткое или под углом.' : ''}` }, imagePart], Object.assign({ timeout: 90000, think: 'minimal' }, opts));
@@ -385,7 +389,7 @@ ${wordsRules('')}
 
 // the story so far, from all the recognised text: gives every later request the book's context
 export async function summarizeBook(text, old, book, opts = {}) {
-  const res = await call([{ text: `${intro(book)}
+  const res = await call([{ text: `${intro(book, opts.notes)}
 ${old ? `Краткое содержание до этого места:\n${old}\n\n` : ''}Вот следующие страницы книги:
 <<<
 ${text}
@@ -397,7 +401,7 @@ ${text}
 
 // text of a page → paragraph translations and every word. Paid AIs get it in parallel pieces.
 export async function readText(paragraphs, book, opts = {}) {
-  const one = (ps) => call([{ text: `${intro(book)}
+  const one = (ps) => call([{ text: `${intro(book, opts.notes)}
 ${around(opts.context, paragraphs, ps)}${SENSE}
 Вот текст. Разбери слова, чтобы потом читатель мог нажимать на любое слово без новых запросов.
 
@@ -428,7 +432,7 @@ ${wordsRules(ps.join(' '))}
 
 // words the first pass skipped: a short follow-up just for them
 export async function readMissing(list, paragraphs, book, opts = {}) {
-  const res = await call([{ text: `${intro(book)}
+  const res = await call([{ text: `${intro(book, opts.notes)}
 ${around(opts.context, null, [])}${SENSE}
 Вот текст:
 """
@@ -445,7 +449,7 @@ ${paragraphs.join('\n\n')}
 
 // paragraph translations, made in the background after the words
 export async function translatePage(paragraphs, book, opts = {}) {
-  const res = await call([{ text: `${intro(book)}
+  const res = await call([{ text: `${intro(book, opts.notes)}
 ${around(opts.context, null, [])}${SENSE}
 Переведи каждый абзац на русский — естественно, как в хорошем художественном переводе. Абзацев: ${paragraphs.length}.
 

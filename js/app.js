@@ -1,6 +1,6 @@
 import { db, uid } from './db.js';
 import { lookup, DICT } from './dict.js';
-import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, summarizeBook, ocrPage, shrink, thumbnail, explain, translateSentence, GeminiError } from './gemini.js';
+import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, notesOf, geminiOut, summarizeBook, ocrPage, shrink, thumbnail, explain, translateSentence, GeminiError } from './gemini.js';
 import * as sync from './sync.js';
 import { readEpub, paginate } from './epub.js';
 import { wordText, setText, wordCard, setCard, shareImage, shareText } from './share.js';
@@ -155,7 +155,8 @@ async function epubSlice(b, n) {
 /* ---------- paper book: she reads her own copy, the app keeps the plan, the words and the stats ---------- */
 // photographed, but not opened for reading yet: more photos can still be added
 const isShot = (s) => !!(s && s.status === 'photos');
-const shotText = (s) => `Сфотографирован · ${s.pages.length} ${plural(s.pages.length, 'страница', 'страницы', 'страниц')}`;
+const pageReady = (p) => !!(p && (p.empty || (p.words || []).length));
+const shotText = (s) => s.pages.every(pageReady) ? 'Готов к чтению' : `Сфотографирован · ${s.pages.length} ${plural(s.pages.length, 'страница', 'страницы', 'страниц')}`;
 const isPaper = (b) => b.mode === 'paper' || !!b.paper;
 async function paperScreen(id, n) {
   n = +n;
@@ -659,7 +660,7 @@ async function bookScreen(id) {
 
 /* upload: every photo is saved to the book as soon as it is taken, so any number of days can be photographed ahead.
    Order of work: shrink → this device → Google Drive (when signed in) → recognition.
-   Only the day being read goes to the AI here; days ahead are recognised when the reader gets to them. */
+   The day being read goes to the AI first, right here; everything else is done by the oven (see below), chapter by chapter. */
 const pending = new Map(); // photos still being saved: slice id → job
 let saveChain = Promise.resolve(); // one photo at a time: shrinking many at once freezes the screen
 const photoPage = (pid, old, ph) => {
@@ -720,7 +721,7 @@ async function upload(id, n) {
   let job = pending.get(sid);
   if (!job) {
     job = { sid, bookId: id, n, sel: -1, running: false, error: '', files: [] };
-    if (isShot(existing)) job.files = existing.pages.map((p) => ({ pid: p.photo, saved: true, drive: p.photoDrive || null, done: !!(p.paragraphs || []).length, ready: !!(p.words || []).length }));
+    if (isShot(existing)) job.files = existing.pages.map((p) => ({ pid: p.photo, saved: true, drive: p.photoDrive || null, done: !!(p.paragraphs || []).length, ready: !!(p.words || []).length, tr: !!p.empty || (p.tr || []).some(Boolean) }));
   }
   const urls = new Map(); // previews of this visit
   const shown = () => location.hash === here && !!$('#shots');
@@ -743,13 +744,13 @@ async function upload(id, n) {
   }
   function prepare(f, first) {
     if (!now || f.ready || f.asked) return;
-    f.asked = true; f.err = null;
+    f.asked = true; f.err = null; ahead++;
     preparePhoto(f, b.title, first).then(async () => {
       patch();
       // the recognised text goes into the day too, so it reaches Drive and the other device
       const ph = await db.get('photos', f.pid);
       await db.update('slices', sid, (s) => isShot(s) ? Object.assign({}, s, { pages: s.pages.map((p) => (p.photo === f.pid ? photoPage(f.pid, p, ph) : p)) }) : undefined);
-    }, (e) => { f.err = e; f.asked = false; patch(); });
+    }, (e) => { f.err = e; f.asked = false; patch(); }).finally(() => { ahead--; bakeSoon(); });
   }
   function save(f) {
     f.bad = false; pending.set(sid, job);
@@ -767,7 +768,7 @@ async function upload(id, n) {
         prepare(f, job.files[0] === f);
       } catch (e) { f.saved = false; f.bad = true; job.error = e && e.name === 'QuotaExceededError' ? 'На устройстве не хватает места для фото.' : 'Часть фото не сохранилась. Нажми на фото с «!» и повтори или убери его.'; }
       if (!left() && pending.get(sid) === job && !job.files.some((x) => x.bad)) pending.delete(sid);
-      patch();
+      patch(); bakeSoon();
     });
   }
   function add(list) {
@@ -804,12 +805,13 @@ async function upload(id, n) {
     const busy = left();
     let title, k, text;
     if (busy) { title = 'Сохраняем фото'; k = saved; text = 'Пока не закрывай приложение — это несколько секунд.'; }
-    else if (!now) { title = 'Фото сохранены'; k = online ? inDrive : saved; text = `${drive} Распознаем, когда дойдёшь до этого кусочка.`; }
+    else if (!now && ready === total) { title = 'Кусочек готов'; k = total; text = `${job.files.every((f) => f.tr) ? 'Текст распознан, слова разобраны, абзацы переведены.' : 'Текст распознан, слова разобраны. ' + (oven.why ? bakeText(b, n) : 'Переводим абзацы.')} ${drive}`; }
+    else if (!now) { title = 'Собираем наполеон'; k = ready; text = `${bakeText(b, n)} ${drive}`; }
     else {
       title = 'Собираем наполеон'; k = done;
       text = (first.err ? 'Не получилось подготовить первую страницу: ' + esc(errMsg(first.err)) + ' ' : first.ready ? 'Первая страница готова. Остальные доготовятся, пока ты читаешь.' : first.done ? 'Текст первой страницы есть, разбираем слова…' : 'Распознаём текст…') + ` Разобрано ${ready} из ${total}. ${drive}`;
     }
-    const live = busy || (now ? job.files.some((f) => f.asked && !f.ready) : online && inDrive < total);
+    const live = busy || (now ? job.files.some((f) => f.asked && !f.ready) : oven.sid === sid);
     return `${layersSVG(total, k)}
       <div class="row" style="justify-content:space-between"><b>${title}</b><span style="color:var(--gold);font-weight:700;white-space:nowrap">${k} из ${total}</span></div>
       <div class="bar${live ? ' live' : ''}"><i style="width:${Math.round(k / total * 100)}%"></i></div>
@@ -899,7 +901,8 @@ async function upload(id, n) {
     patch();
   });
   sync.onState(patch);
-  addEventListener('hashchange', () => { off(); clearTimeout(pickT); urls.forEach((u) => URL.revokeObjectURL(u)); urls.clear(); }, { once: true });
+  const offBake = onBake((pid, what) => { const f = pid && job.files.find((x) => x.pid === pid); if (f) { f.done = true; f.err = null; if (what === 'words') f.ready = true; if (what === 'tr') f.tr = true; } patch(); });
+  addEventListener('hashchange', () => { off(); offBake(); clearTimeout(pickT); urls.forEach((u) => URL.revokeObjectURL(u)); urls.clear(); }, { once: true });
   draw();
   sync.pushPhotos();
   (async () => { for (const f of job.files.filter((x) => x.saved)) { if (location.hash !== here) return; await loadThumb(f); prepare(f, job.files[0] === f); } })();
@@ -911,7 +914,13 @@ let ocrActive = 0;
 const OCR_PARALLEL = 3;
 function ocrNext() { while (ocrActive < OCR_PARALLEL && ocrQueue.length) ocrQueue.shift()(); }
 function ocrPhoto(photoId, title, opts = {}) {
-  if (ocrJobs.has(photoId)) { if (opts.priority) ocrJobs.get(photoId).bump(); return ocrJobs.get(photoId); }
+  const same = ocrJobs.get(photoId);
+  if (same) {
+    if (opts.priority) same.bump();
+    // the oven gave up on it (free limit), but now someone is waiting: ask again the usual way
+    return same.quiet && !opts.quiet ? same.catch(() => ocrPhoto(photoId, title, opts)) : same;
+  }
+  const ask = opts.quiet ? { free: true, notes: opts.notes, onWait: opts.onWait } : { priority: true, onWait: opts.onWait };
   let bump = () => {};
   const p = new Promise((resolve, reject) => {
     const run = async () => {
@@ -920,9 +929,9 @@ function ocrPhoto(photoId, title, opts = {}) {
         const ph = await db.get('photos', photoId);
         if (ph && ph.ocr) return resolve(ph.ocr);
         if (!ph || !ph.blob) throw new GeminiError('Фото не найдено на устройстве.', 'photo');
-        let res = await ocrPage(await fileToPart(ph.blob, 1400), title, { priority: true, onWait: opts.onWait });
+        let res = await ocrPage(await fileToPart(ph.blob, 1400), title, ask);
         // nothing found is usually a failed reading (busy model, a backup AI that can't see photos): try once more, bigger
-        if (!res.paragraphs.length) res = await ocrPage(await fileToPart(ph.blob, 2000), title, { priority: true, onWait: opts.onWait, retry: true });
+        if (!res.paragraphs.length) res = await ocrPage(await fileToPart(ph.blob, 2000), title, Object.assign({ retry: true }, ask));
         if (res.paragraphs.length) await db.update('photos', photoId, (cur) => cur && Object.assign({}, cur, { ocr: res }));
         resolve(res);
       } catch (e) { reject(e); } finally { ocrActive--; ocrNext(); }
@@ -931,7 +940,7 @@ function ocrPhoto(photoId, title, opts = {}) {
     if (opts.priority) ocrQueue.unshift(run); else ocrQueue.push(run);
     ocrNext();
   });
-  p.bump = () => bump();
+  p.bump = () => bump(); p.quiet = !!opts.quiet;
   ocrJobs.set(photoId, p);
   // the result is kept on the photo itself: drop the job once done, so a page can be read again
   p.then(() => ocrJobs.delete(photoId), () => ocrJobs.delete(photoId));
@@ -941,17 +950,20 @@ function ocrPhoto(photoId, title, opts = {}) {
 const wordJobs = new Map();
 const GV = 6;
 let curVer = String(GV); // rules version + the reader's notes: a change in either redoes the pages once
-const useBook = (b) => { setBookNotes(b); curVer = GV + '.' + hashStr(((b && b.notes) || '') + (b && b.summary ? '|s' : '')); }; // version of the breakdown rules: older pages are redone once in the background
+const verOf = (b) => GV + '.' + hashStr(((b && b.notes) || '') + (b && b.summary ? '|s' : ''));
+const useBook = (b) => { setBookNotes(b); curVer = verOf(b); }; // version of the breakdown rules: older pages are redone once in the background
 function wordsPhoto(photoId, title, paragraphs, opts = {}) {
-  if (wordJobs.has(photoId)) return wordJobs.get(photoId);
+  const same = wordJobs.get(photoId), ver = opts.ver || curVer;
+  if (same) return same.quiet && !opts.quiet ? same.catch(() => wordsPhoto(photoId, title, paragraphs, opts)) : same;
   const p = (async () => {
     const ph = await db.get('photos', photoId);
-    if (ph && ph.words && ph.gv === curVer) return ph.words;
-    const res = await readText(paragraphs, title, { priority: !!opts.priority, onWait: opts.onWait, context: opts.context });
+    if (ph && ph.words && ph.gv === ver) return ph.words;
+    const res = await readText(paragraphs, title, { priority: !!opts.priority, onWait: opts.onWait, context: opts.context, free: !!opts.quiet, notes: opts.notes });
     const words = (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase);
-    await db.update('photos', photoId, (cur) => cur && Object.assign({}, cur, { words, gv: curVer }));
+    await db.update('photos', photoId, (cur) => cur && Object.assign({}, cur, { words, gv: ver }));
     return words;
   })();
+  p.quiet = !!opts.quiet;
   wordJobs.set(photoId, p);
   p.catch(() => wordJobs.delete(photoId));
   return p;
@@ -959,6 +971,169 @@ function wordsPhoto(photoId, title, paragraphs, opts = {}) {
 // photo → text → words, in a row (upload screen)
 function preparePhoto(item, title, first) {
   return ocrPhoto(item.pid, title, { priority: first }).then((o) => { item.done = true; return o.paragraphs.length ? wordsPhoto(item.pid, title, o.paragraphs, { priority: first }) : []; }).then(() => { item.ready = true; });
+}
+
+const wordsOf = (t) => (String(t || '').toLowerCase().match(/[\p{L}\p{M}]+(?:['’][\p{L}\p{M}]+)*/gu) || []);
+// words of a page that have neither a breakdown nor a dictionary entry
+function missingWords(paragraphs, got) {
+  const have = new Set();
+  got.forEach((w) => wordsOf(w.phrase).forEach((x) => have.add(x)));
+  const out = new Set();
+  paragraphs.forEach((p) => wordsOf(p).forEach((x) => { const a = x.replace(/’/g, "'"); if (!have.has(x) && !DICT.has(a) && !DICT.has(a.replace(/'(s|ll|re|ve|d|m)$/, '')) && !/^\d+$/.test(x)) out.add(x); }));
+  paragraphs.forEach((p) => { for (const m of p.matchAll(/([^\s«"“”‘’—–-])?\s+(\p{Lu}[\p{L}\p{M}]+)/gu)) { const x = m[2].toLowerCase(); if (m[1] && !/[.!?…:]/.test(m[1]) && x !== 'i' && !have.has(x)) out.add(x); } });
+  return [...out];
+}
+
+/* the oven: gets every photographed slice ready by itself, on any screen, while the app is open.
+   One order for everything: the slice being read now, then the next ones chapter by chapter (photo → text → summary so far → words → paragraph translations).
+   Results go into the slice, so they reach Google Drive and the other device. The paid backup AI is never used here. */
+const oven = { sid: '', why: '' }; // slice in work; why it waits: '' | drive | other | net | key | daily
+const bakeSubs = new Set(), bakeFails = new Map(), sumFails = new Set();
+const onBake = (f) => { bakeSubs.add(f); return () => bakeSubs.delete(f); };
+const baked = (pid, what) => bakeSubs.forEach((f) => f(pid, what)); // what: 'text' | 'words' | 'slice' | 'state'
+let ahead = 0; // pages the upload screen is preparing right now: they go first
+let reading = null; // the open reader prepares its own slice
+const openReader = () => (reading && location.hash.startsWith(reading.hash) ? reading : null);
+let baking = false, bakeMore = false, bakeT = null;
+const DEVICE = (() => { try { let d = localStorage.getItem('readknead.device'); if (!d) localStorage.setItem('readknead.device', d = uid()); return d; } catch { return uid(); } })();
+function bakeSoon(ms = 300) { if (baking) { bakeMore = true; return; } clearTimeout(bakeT); bakeT = setTimeout(bake, ms); }
+
+const failed3 = (p) => (bakeFails.get(p.photo || p.photoDrive) || 0) >= 3;
+const noText = (p) => !!(p && !(p.paragraphs || []).length && !p.empty && (p.photo || p.photoDrive));
+const noWords = (p) => !!(p && (p.paragraphs || []).length && !(p.words || []).length && (p.photo || p.photoDrive));
+const noTr = (p) => !!(p && (p.paragraphs || []).length && !(p.tr || []).some(Boolean) && (p.photo || p.photoDrive) && (bakeFails.get('tr:' + (p.photo || p.photoDrive)) || 0) < 3);
+const toBake = (s) => (s.pages || []).some((p) => ((noText(p) || noWords(p)) && !failed3(p)) || noTr(p));
+// new names and terms of the book join its list; the ones found ahead wait in their page until the reader gets there
+const addGloss = (old, add) => { const key = (x) => x.split(/\s[—-]\s/)[0].trim().toLowerCase(), have = new Set((old || []).map(key)); return (old || []).concat((add || []).filter((x) => !have.has(key(x)) && have.add(key(x)))).slice(-60); };
+async function nextToBake() {
+  const books = (await db.all('books')).filter((b) => b.source !== 'epub').sort((x, y) => (y.lastOpenedAt || y.createdAt) - (x.lastOpenedAt || x.createdAt));
+  const first = [], later = [];
+  for (const b of books) {
+    const st = await bookState(b);
+    [...st.byN.values()].filter((s) => s.status !== 'read' && !s.skipped && !pending.has(s.id) && !(openReader() && reading.sid === s.id) && toBake(s))
+      .sort((x, y) => x.n - y.n).forEach((s) => (s.n <= st.cur ? first : later).push({ b, s }));
+  }
+  return first[0] || later[0] || null;
+}
+async function bake() {
+  if (baking) return;
+  clearTimeout(bakeT); baking = true; bakeMore = false;
+  let wait = 0, last = null;
+  const state = (sid, why) => { if (oven.sid !== sid || oven.why !== why) { oven.sid = sid; oven.why = why; baked('', 'state'); } };
+  try {
+    while (settings.key) {
+      if (ahead || (openReader() && reading.busy())) { state('', ''); break; } // they call bakeSoon() when done
+      const job = await nextToBake();
+      if (last && (!job || job.s.id !== last)) { last = null; baked('', 'slice'); }
+      if (!job) { state('', ''); break; }
+      // Drive first: the other device may have done it already
+      if (sync.available() && sync.state.enabled && !sync.state.pulled) { state('', 'drive'); break; }
+      if (settings.provider === 'gemini' && geminiOut()) { state('', 'daily'); wait = 600000; break; }
+      if (last !== job.s.id && sync.signedIn() && Date.now() - sync.state.lastSync > 60000) {
+        last = job.s.id;
+        await sync.syncNow(); continue;
+      }
+      const lock = job.s.oven;
+      if (lock && lock.dev !== DEVICE && Date.now() - lock.at < 300000) { state('', 'other'); wait = 120000; break; }
+      last = job.s.id;
+      state(job.s.id, '');
+      const e = await bakeStep(job.b, job.s);
+      if (!e) continue;
+      if (e.kind === 'daily' || e.kind === 'key') { state('', e.kind); wait = e.kind === 'daily' ? 600000 : 0; break; }
+      if (e.kind === 'network' || !navigator.onLine) { state('', 'net'); wait = 60000; break; }
+      if (e.kind === 'rate') { wait = 60000; break; }
+      if (e.kind !== 'photo') { wait = 15000; break; } // a hiccup: the same page again in a moment, up to 3 times
+    }
+    if (!settings.key) state('', 'key');
+  } catch (e) { console.error(e); wait = 60000; }
+  baking = false;
+  if (bakeMore && !wait) bakeSoon(); else if (wait) bakeT = setTimeout(bake, wait);
+}
+// one small step, so that the order is checked again after each: up to two photos, or the summary, or the words of one page
+async function bakeStep(b, s) {
+  const mine = () => ({ dev: DEVICE, at: Date.now() });
+  const write = (page, patch) => openReader() && reading.sid === s.id ? null // just opened: the reader takes it from the photo
+    : db.update('slices', s.id, (cur) => cur && Object.assign({}, cur, { oven: mine(), pages: (cur.pages || []).map((p) => ((page.photo ? p.photo === page.photo : p.photoDrive === page.photoDrive) ? Object.assign({}, p, patch(p)) : p)) }));
+  const count = (page, e, kind = '') => { const k = kind + (page.photo || page.photoDrive); if (!['daily', 'key', 'network', 'rate'].includes(e.kind) && navigator.onLine) bakeFails.set(k, e.kind === 'photo' ? 3 : (bakeFails.get(k) || 0) + 1); return e; };
+  if (!s.oven || s.oven.dev !== DEVICE || Date.now() - s.oven.at > 120000) await db.update('slices', s.id, (cur) => cur && Object.assign({}, cur, { oven: mine() }));
+
+  // 1. text of the photos; two at a time, so there is always room for a page the reader is waiting for
+  const shots = s.pages.filter((p) => noText(p) && !failed3(p)).slice(0, 2);
+  if (shots.length) {
+    const errs = await Promise.all(shots.map(async (page) => {
+      try {
+        const pid = page.photo || 'd:' + page.photoDrive;
+        const ph = await db.get('photos', pid);
+        if (!ph || !ph.blob) {
+          const blob = page.photoDrive ? await sync.downloadPhoto(page.photoDrive).catch(() => null) : null;
+          if (!blob) throw new GeminiError('Фото этой страницы нет на этом устройстве.', 'photo');
+          await db.put('photos', { id: pid, sliceId: s.id, blob, driveId: page.photoDrive });
+        }
+        const res = await ocrPhoto(pid, b.title, { quiet: true, notes: notesOf(b) });
+        await write(page, (p) => ((p.paragraphs || []).length ? {} : { number: res.number ?? p.number ?? null, paragraphs: res.paragraphs, empty: !res.paragraphs.length }));
+        baked(page.photo, res.paragraphs.length ? 'text' : 'words');
+      } catch (e) { return count(page, e); }
+    }));
+    return errs.find((e) => e && ['daily', 'key', 'network', 'rate'].includes(e.kind)) || errs.find(Boolean);
+  }
+
+  // 2. the story up to this slice. Kept in the slice: the book's own summary must not run ahead of the reader
+  let ctx = s.ctx;
+  if (ctx === undefined) {
+    const before = (await db.byBook('slices', b.id)).filter((x) => x.n <= s.n && x.pages).sort((x, y) => x.n - y.n);
+    let base = { n: b.sumN || 0, text: b.summary || '' };
+    before.forEach((x) => { if (x.n < s.n && x.ctx && x.n > base.n) base = { n: x.n, text: x.ctx }; });
+    ctx = base.text;
+    const words = before.filter((x) => x.n > base.n).flatMap((x) => x.pages.flatMap((p) => p.paragraphs || [])).join('\n\n').split(/\s+/);
+    if (words.length > 150 && !sumFails.has(s.id)) {
+      try { ctx = (await summarizeBook(words.slice(-30000).join(' '), base.text, b.title, { free: true, notes: notesOf(Object.assign({}, b, { summary: base.text })) })) || ctx; }
+      catch (e) { if (!['daily', 'key', 'network', 'rate'].includes(e.kind)) sumFails.add(s.id); return e; }
+    }
+    await db.update('slices', s.id, (cur) => cur && Object.assign({}, cur, { ctx, oven: mine() }));
+    return null;
+  }
+
+  // 3. words, page by page
+  const found = (await db.byBook('slices', b.id)).filter((x) => x.n <= s.n).sort((x, y) => x.n - y.n).flatMap((x) => (x.pages || []).flatMap((p) => p.gl || []));
+  const bk = Object.assign({}, b, { summary: ctx, gloss: addGloss(b.gloss, found) }), ver = verOf(bk);
+  const prevOf = (k) => (k > 0 ? (s.pages[k - 1].paragraphs || []).join('\n\n').split(/\s+/).slice(-220).join(' ') : '');
+  const i = s.pages.findIndex((p) => noWords(p) && !failed3(p)), page = s.pages[i];
+  // 4. paragraph translations, when all the words of the slice are ready
+  if (!page) {
+    const k = s.pages.findIndex(noTr), pg = s.pages[k];
+    if (!pg) return null;
+    try {
+      const tr = await translatePage(pg.paragraphs, b.title, { free: true, notes: notesOf(bk), context: prevOf(k) });
+      if (![...tr].some(Boolean)) throw new GeminiError('Нейросеть вернула пустой перевод.', 'empty');
+      await write(pg, (p) => {
+        if ((p.tr || []).some(Boolean)) return {};
+        const have = new Set((p.words || []).map((w) => w.phrase.toLowerCase())), ex = (tr.ex || []).filter((x) => !have.has(x.phrase.toLowerCase()));
+        return Object.assign({ tr: [...tr] }, tr.gl && tr.gl.length ? { gl: tr.gl } : {}, ex.length && (p.words || []).length ? { words: p.words.concat(ex) } : {});
+      });
+      baked(pg.photo, 'tr');
+      return null;
+    } catch (e) { return count(pg, e, 'tr:'); }
+  }
+  try {
+    const opts = { quiet: true, free: true, notes: notesOf(bk), ver, context: prevOf(i) };
+    let got = await wordsPhoto(page.photo || 'd:' + page.photoDrive, b.title, page.paragraphs, opts);
+    if (!got.length) { wordJobs.delete(page.photo || 'd:' + page.photoDrive); throw new GeminiError('Нейросеть вернула пустой разбор.', 'empty'); }
+    const miss = missingWords(page.paragraphs, got);
+    if (miss.length) { try { got = got.concat(await readMissing(miss.slice(0, 60), page.paragraphs, b.title, opts)); } catch {} }
+    await write(page, (p) => ((p.words || []).length ? {} : { words: got, gv: ver, fv: 4, filled: true }));
+    baked(page.photo, 'words');
+    return null;
+  } catch (e) { return count(page, e); }
+}
+// what the upload screen says about a slice that isn't being read yet
+function bakeText(b, n) {
+  if (oven.why === 'daily') return 'Дневной лимит Gemini закончился. Продолжим сами, когда он обновится.';
+  if (oven.why === 'drive') return sync.needsHelp() ? 'Продолжим, когда снова войдёшь в Google.' : 'Проверяем, что уже готово в Google Drive.';
+  if (oven.why === 'other') return 'Страницы сейчас готовит другое твоё устройство.';
+  if (oven.why === 'net') return 'Нет связи. Продолжим, когда появится интернет.';
+  if (oven.why === 'key') return 'Нейросеть не приняла ключ. Проверь его в настройках.';
+  if (oven.sid === `${b.id}:${n}`) return 'Распознаём и разбираем слова, пока приложение открыто.';
+  return 'Готовим кусочки по порядку, этот в очереди.';
 }
 
 /* reader */
@@ -1086,7 +1261,6 @@ async function reader(id, n) {
   }
   // ---- breakdown prepared in advance, page by page ----
   const norm = (t) => t.toLowerCase();
-  const wordsOf = (t) => (String(t || '').toLowerCase().match(/[\p{L}\p{M}]+(?:['’][\p{L}\p{M}]+)*/gu) || []);
   const glossWait = new Map(), glossStart = new Map();
   let glossBusy = false, alive = true; const glossErr = new Map();
   const hasWords = (i) => !!(s.pages[i] && ((Array.isArray(s.pages[i].words) && s.pages[i].words.length) || s.pages[i].empty));
@@ -1154,7 +1328,7 @@ async function reader(id, n) {
     });
     glossWait.set(i, pr);
     // forget the promise once it settles: a later redo must start a new request
-    pr.then(() => { if (glossWait.get(i) === pr) glossWait.delete(i); }, () => { if (glossWait.get(i) === pr) glossWait.delete(i); });
+    pr.then(() => { if (glossWait.get(i) === pr) glossWait.delete(i); bakeSoon(); }, () => { if (glossWait.get(i) === pr) glossWait.delete(i); bakeSoon(); });
     return pr;
   }
   // older pages (read before words were stored together): prepare only the page being read and the next one
@@ -1217,6 +1391,8 @@ async function reader(id, n) {
   });
   // background: while you read, every page of this slice gets ready — words first (nearest pages first), then translations
   let pfRunning = false;
+  const here = { sid: s.id, hash: `#/read/${id}/${n}`, busy: () => pfRunning || glossWait.size > 0 || ocrWait.size > 0 };
+  reading = here;
   const trErr = new Set(), fillErr = new Set();
   const fatal = (e) => e && (e.kind === 'key' || e.kind === 'daily');
   const order = () => { const n = s.pages.length, out = []; for (let k = pos; k < n; k++) out.push(k); for (let k = 0; k < pos; k++) out.push(k); return out; };
@@ -1229,6 +1405,12 @@ async function reader(id, n) {
     markReady();
   }
   let sumTried = false;
+  // names and terms the oven found on these pages
+  async function takeGloss() {
+    const add = s.pages.flatMap((p) => p.gl || []); if (!add.length) return;
+    const bk = await db.get('books', id), gloss = bk && addGloss(bk.gloss, add);
+    if (bk && gloss.length !== (bk.gloss || []).length) useBook(await db.put('books', Object.assign({}, bk, { gloss })));
+  }
   async function prefetch() {
     if (needPull()) { syncBar(); markReady(); return; }
     current();
@@ -1236,9 +1418,12 @@ async function reader(id, n) {
     try {
       if (alive && !sumTried) {
         sumTried = true;
+        await takeGloss();
         try {
           const bk = (await db.get('books', id)) || b;
-          if ((bk.sumN || 0) < n) {
+          if ((bk.sumN || 0) < n && s.ctx) { // the oven has already made the summary up to this slice
+            useBook(await db.put('books', Object.assign({}, bk, { summary: s.ctx, sumN: n })));
+          } else if ((bk.sumN || 0) < n) {
             // everything recognised up to here that the summary hasn't seen yet
             const all = (await db.byBook('slices', id)).filter((x) => x.n > (bk.sumN || 0) && x.n <= n && x.pages).sort((x, y) => x.n - y.n);
             const words = all.flatMap((x) => x.pages.flatMap((p) => p.paragraphs || [])).join('\n\n').split(/\s+/);
@@ -1291,7 +1476,7 @@ async function reader(id, n) {
         if (i !== undefined) { try { await trFor(i); if (!hasTr(i)) trErr.add(i); } catch (e) { trErr.add(i); if (fatal(e)) return; } continue; } // an empty answer counts as a failure, otherwise this loop never ends and freezes the screen
         break;
       }
-    } finally { pfRunning = false; }
+    } finally { pfRunning = false; bakeSoon(); }
   }
   function markReady() {
     const d = $('#gstate'); if (!d) return;
@@ -1318,15 +1503,6 @@ async function reader(id, n) {
     d.innerHTML = err ? 'разбор не готов' : wt > 0 ? `<i class="dot-spin" aria-hidden="true"></i>лимит ${activeName()} в минуту · ждём ${wt} с` : `<i class="dot-spin" aria-hidden="true"></i>готовим разбор · ${activeName()}${t0 ? ' · ' + Math.round((Date.now() - t0) / 1000) + ' с' : ''}`;
   }
   const tick = setInterval(() => { if (!alive) return clearInterval(tick); if (glossWait.has(pos) || ocrWait.has(pos)) markReady(); }, 1000);
-  // words of a page that have neither a breakdown nor a dictionary entry
-  function missingWords(paragraphs, got) {
-    const have = new Set();
-    got.forEach((w) => wordsOf(w.phrase).forEach((x) => have.add(x)));
-    const out = new Set();
-    paragraphs.forEach((p) => wordsOf(p).forEach((x) => { const a = x.replace(/’/g, "'"); if (!have.has(x) && !DICT.has(a) && !DICT.has(a.replace(/'(s|ll|re|ve|d|m)$/, '')) && !/^\d+$/.test(x)) out.add(x); }));
-    paragraphs.forEach((p) => { for (const m of p.matchAll(/([^\s«"“”‘’—–-])?\s+(\p{Lu}[\p{L}\p{M}]+)/gu)) { const x = m[2].toLowerCase(); if (m[1] && !/[.!?…:]/.test(m[1]) && x !== 'i' && !have.has(x)) out.add(x); } });
-    return [...out];
-  }
   function fromGloss(si, ti, alone) {
     const items = hasWords(pos) ? s.pages[pos].words : null;
     if (!items) return null;
@@ -1652,7 +1828,7 @@ async function reader(id, n) {
   addEventListener('resize', relayout);
   if (document.fonts) document.fonts.ready.then(relayout);
   document.onkeydown = (e) => { if (e.key === 'Escape') closeSheet(); };
-  addEventListener('hashchange', () => { alive = false; }, { once: true });
+  addEventListener('hashchange', () => { alive = false; if (reading === here) reading = null; }, { once: true });
   drawPage(); markReady(); syncBar(); prefetch();
 }
 
@@ -2090,6 +2266,7 @@ async function render() {
     app.innerHTML = `<div class="screen"><main class="wrap stack" style="padding-top:60px"><h2>Что-то пошло не так</h2><p class="muted">${esc(e.message || e)}</p><a class="btn" href="#/">На полку</a></main></div>`;
   }
   if (a !== 'read') window.scrollTo(0, 0);
+  bakeSoon();
 }
 addEventListener('hashchange', render);
 migrateVerbs().catch(() => {});
@@ -2103,6 +2280,13 @@ sync.onState(() => {
   const help = sync.needsHelp(); if (help !== helpWas) { helpWas = help; if (onShelf()) refresh(); }
 });
 sync.onData(() => { if (onShelf() || /^#\/book\//.test(location.hash)) refresh(); });
+// the oven starts again when there is a reason to: Drive has answered, the internet is back, the app is on the screen
+let pulledWas = false;
+sync.onState(() => { if (sync.state.pulled !== pulledWas) { pulledWas = sync.state.pulled; bakeSoon(); } });
+sync.onData(() => bakeSoon());
+addEventListener('online', () => bakeSoon());
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') bakeSoon(); });
+onBake((pid, what) => { if (what === 'slice' && (onShelf() || /^#\/book\//.test(location.hash))) refresh(); });
 const hello = sync.start(); if (hello) toast(hello);
 render();
 
