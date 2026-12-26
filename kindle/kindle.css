@@ -1,0 +1,48 @@
+/* Light version for e-readers: black on white, no animation, no web fonts, no flex/grid (old Kindle browsers lack them) */
+* { -webkit-box-sizing: border-box; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; padding: 0; background: #fff; color: #000; }
+body { font-family: Bookerly, Georgia, 'Times New Roman', serif; line-height: 1.35; -webkit-text-size-adjust: 100%; }
+h1 { font-size: 2em; line-height: 1.15; margin: 0; font-weight: bold; }
+h2 { font-size: 1.35em; line-height: 1.2; margin: 0; }
+p { margin: .6em 0; }
+img { border: 0; }
+.wrap { max-width: 40em; margin: 0 auto; padding: 0 1em 2em; }
+.mid { max-width: 26em; margin: 0 auto; padding: 18% 1em 0; text-align: center; }
+.small { font-size: .85em; }
+.code { font-size: 2em; font-weight: bold; letter-spacing: .06em; border: 3px solid #000; padding: .3em .2em; margin: .5em 0; }
+.btn { display: block; width: 100%; margin: .6em 0 0; padding: .7em .6em; border: 2px solid #000; background: #fff; color: #000; font: inherit; font-weight: bold; text-align: center; text-decoration: none; cursor: pointer; -webkit-appearance: none; border-radius: 0; }
+.btn.main { background: #000; color: #fff; }
+.btn.off { border-color: #999; color: #777; }
+.head { border-bottom: 3px solid #000; padding: .8em 0 .6em; margin-bottom: 1em; overflow: hidden; }
+.head .btn { float: right; width: auto; margin: 0 0 0 .6em; padding: .35em .7em; }
+.item { border-bottom: 1px solid #000; padding: 1em 0; overflow: hidden; }
+.item .pic { float: left; width: 5em; margin-right: 1em; border: 1px solid #000; }
+.item .txt { overflow: hidden; }
+.row { width: 100%; border-collapse: collapse; }
+.row td { padding: 0; vertical-align: middle; }
+.row td + td { padding-left: .6em; }
+.row .btn { margin-top: 0; }
+.line { display: block; width: 100%; padding: .75em 0; border: 0; border-bottom: 1px solid #000; background: none; color: #000; font: inherit; text-align: left; -webkit-appearance: none; }
+.line b { display: block; }
+.line.cur { border-left: .4em solid #000; padding-left: .7em; }
+
+/* reader: the screen never scrolls, it flips */
+.rd-top { height: 2.6em; line-height: 2.6em; border-bottom: 1px solid #000; overflow: hidden; }
+.rd-top td { white-space: nowrap; }
+.rd-top button { border: 0; background: none; color: #000; font: inherit; font-weight: bold; height: 2.5em; padding: 0 .9em; -webkit-appearance: none; }
+.rd-top .t { width: 100%; text-align: center; font-size: .85em; }
+.rd-box { overflow: hidden; position: relative; margin: 0 1.1em; }
+.rd-box p { margin: 0; text-indent: 1.4em; }
+.rd-box p.first { text-indent: 0; }
+/* messages of a chat: a bar on the sender's side; no vertical padding, or lines would be cut at the screen's edge */
+.rd-box p.slip { text-indent: 0; white-space: pre-line; margin: 0 8%; padding-left: .6em; border-left: 4px double #000; }
+.rd-box p.msg { text-indent: 0; margin-right: 22%; padding-left: .6em; border-left: 4px solid #000; }
+.rd-box p.msg.r { margin-right: 0; margin-left: 22%; padding-left: 0; padding-right: .6em; border-left: 0; border-right: 4px solid #000; text-align: right; }
+.rd-box .seen { border-bottom: 2px dotted #000; }
+.rd-box .hit { background: #000; color: #fff; }
+.rd-bot { position: fixed; left: 0; right: 0; bottom: 0; background: #fff; padding: .4em 1em .5em; }
+#card { display: none; position: fixed; left: 0; right: 0; background: #fff; padding: .8em 1.1em 1em; max-height: 62%; overflow: auto; -webkit-overflow-scrolling: touch; }
+#card.low { display: block; bottom: 0; border-top: 4px solid #000; }
+#card.high { display: block; top: 0; border-bottom: 4px solid #000; }
+#card .mean { font-size: 1.15em; margin: .3em 0; }
+#card p { margin: .3em 0; }

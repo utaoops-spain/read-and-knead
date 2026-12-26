@@ -11,5 +11,7 @@
   Cache-Control: no-cache
 /js/*
   Cache-Control: no-cache
+/kindle/*
+  Cache-Control: no-cache
 /styles.css
   Cache-Control: no-cache

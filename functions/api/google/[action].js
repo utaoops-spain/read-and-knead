@@ -38,13 +38,18 @@ function reply(status, body, cookies = [], headers = {}) {
   return new Response(body ? JSON.stringify(body) : null, { status, headers: h });
 }
 const google = (params) => fetch('https://oauth2.googleapis.com/token', { method: 'POST', body: new URLSearchParams(params) });
-// only screens of this app, never an outside address
-const screen = (v) => (/^#\/[\w:/-]*$/.test(v || '') ? v : '#/');
+// only screens of this app, never an outside address; 'kindle' is the light version for e-readers
+const screen = (v) => (v === 'kindle' || /^#\/[\w:/-]*$/.test(v || '') ? v : '#/');
+// Sign-in by a code typed on the phone, for e-readers where Google's own page doesn't open (optional, see SETUP.md).
+// It needs its own Google client, so its keys are marked with 'tv|' and renewed with that client.
+const TV = 'tv|';
+const tvClient = (env) => (env.GOOGLE_TV_CLIENT_ID && env.GOOGLE_TV_CLIENT_SECRET ? { client_id: env.GOOGLE_TV_CLIENT_ID, client_secret: env.GOOGLE_TV_CLIENT_SECRET } : null);
+const device = (value, age) => `mh_device=${value}; Max-Age=${age}; SameSite=Strict; ${PATH}`;
 
 export async function onRequestGet({ request, env, params }) {
   const url = new URL(request.url), secret = env.GOOGLE_CLIENT_SECRET;
   const redirect_uri = url.origin + '/api/google/callback';
-  const back = (result, to) => reply(302, null, [state('', 0)], { Location: `/?google=${result}${screen(to)}` });
+  const back = (result, to) => reply(302, null, [state('', 0)], { Location: screen(to) === 'kindle' ? `/kindle/?google=${result}` : `/?google=${result}${screen(to)}` });
   if (!secret) return back('error');
 
   if (params.action === 'login') {
@@ -75,14 +80,33 @@ export async function onRequestPost({ request, env, params }) {
   // only this site's own pages may ask
   if (request.headers.get('Origin') !== new URL(request.url).origin || request.headers.get('X-Requested-With') !== 'XMLHttpRequest') return reply(403, { error: 'forbidden' });
   if (params.action === 'logout') return reply(200, { ok: true }, [session('', 0)]);
+  const tv = tvClient(env);
+  if (params.action === 'device' && tv) {
+    const r = await fetch('https://oauth2.googleapis.com/device/code', { method: 'POST', body: new URLSearchParams({ client_id: tv.client_id, scope: SCOPE + ' profile' }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.device_code) return reply(502, { error: 'google' });
+    return reply(200, { user_code: d.user_code, verification_url: d.verification_url, expires_in: d.expires_in, interval: d.interval }, [device(await seal(d.device_code, secret), d.expires_in)]);
+  }
+  if (params.action === 'poll' && tv) {
+    const saved = cookie(request, 'mh_device'), device_code = saved && await unseal(saved, secret);
+    if (!device_code) return reply(400, { error: 'expired' });
+    const r = await google({ ...tv, device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' });
+    const t = await r.json().catch(() => ({}));
+    if (t.error === 'authorization_pending') return reply(200, { wait: true });
+    if (t.error === 'slow_down') return reply(200, { wait: true, slow: true });
+    if (t.error === 'access_denied') return reply(403, { error: 'denied' }, [device('', 0)]);
+    if (!r.ok || !t.refresh_token) return reply(r.status >= 500 ? 502 : 400, { error: 'google' });
+    if (!String(t.scope || '').split(' ').includes(SCOPE)) return reply(403, { error: 'scope' }, [device('', 0)]);
+    return reply(200, { ok: true }, [device('', 0), session(await seal(TV + t.refresh_token, secret))]);
+  }
   if (params.action !== 'token') return reply(404, { error: 'not_found' });
 
   const value = cookie(request, 'mh_google');
-  const refresh_token = value && await unseal(value, secret);
-  if (!refresh_token) return reply(401, { error: 'signed_out' });
-  const r = await google({ client_id: GOOGLE_CLIENT_ID, client_secret: secret, refresh_token, grant_type: 'refresh_token' });
+  const key = value && await unseal(value, secret), byTv = !!key && key.startsWith(TV);
+  if (!key || (byTv && !tv)) return reply(401, { error: 'signed_out', code: !!tv });
+  const r = await google({ ...(byTv ? tv : { client_id: GOOGLE_CLIENT_ID, client_secret: secret }), refresh_token: byTv ? key.slice(TV.length) : key, grant_type: 'refresh_token' });
   const t = await r.json().catch(() => ({}));
-  if (t.error === 'invalid_grant') return reply(401, { error: 'signed_out' }, [session('', 0)]);
+  if (t.error === 'invalid_grant') return reply(401, { error: 'signed_out', code: !!tv }, [session('', 0)]);
   if (!r.ok || !t.access_token) return reply(502, { error: 'google' });
   return reply(200, { access_token: t.access_token, expires_in: t.expires_in }, [session(value)]);
 }

@@ -55,6 +55,16 @@
 
 Код — `functions/api/google/[action].js`. Он ничего не хранит: долгий ключ Google лежит зашифрованным в cookie в браузере самого пользователя.
 
+## 5. Kindle (облегчённая версия)
+
+Адрес: `https://read-and-knead.pages.dev/kindle/`. С обычного адреса Kindle попадает туда сам. Код лежит в папке `kindle/` и написан на старом JavaScript (ES5): современный браузер Kindle не запускает.
+
+Если Google не пускает войти прямо с Kindle, включи вход по коду с телефона:
+
+1. console.cloud.google.com → проект Read&Knead → **Google Auth Platform → Clients → Create client** → тип **TVs and Limited Input devices**, имя `Read&Knead Kindle`. Проект должен быть тот же самый, иначе Kindle не увидит книги.
+2. dash.cloudflare.com → **Workers & Pages → read-and-knead → Settings → Variables and Secrets → Add**, два значения типа **Secret**: `GOOGLE_TV_CLIENT_ID` и `GOOGLE_TV_CLIENT_SECRET`.
+3. **Deployments** → у последней сборки **⋯ → Retry deployment**. На экране входа появится кнопка «Войти по коду с телефона».
+
 ## Что где хранится
 
 - Книги, текст страниц, коробка слов — IndexedDB в браузере пользователя.
