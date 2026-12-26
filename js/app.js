@@ -380,7 +380,7 @@ async function shelf() {
       return `<span class="wk"><small>${w}</small>${calCell(k, d.getDate(), p, done.get(k) || 0, max, now)}</span>`;
     }).join('');
     week = `<button class="card week" id="calb" aria-label="Открыть календарь чтения">
-      <div class="row" style="justify-content:space-between;align-items:baseline;gap:8px"><h2 style="margin:0">Календарь чтения</h2><span class="small muted cal-streak">${streak ? `${streak} ${plural(streak, 'день', 'дня', 'дней')} подряд` : 'Сегодня ещё не читали'}</span></div>
+      <div class="row" style="justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:2px 8px"><h2 style="margin:0">Календарь чтения</h2><span class="small muted cal-streak">${streak ? `${streak} ${plural(streak, 'день', 'дня', 'дней')} подряд` : 'Сегодня ещё не читали'}</span></div>
       <div class="wk-row">${cells}</div></button>`;
   }
   const ss = sync.state, offline = sync.available() && ss.enabled && !sync.signedIn() && ss.status !== 'syncing';
