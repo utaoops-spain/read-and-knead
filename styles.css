@@ -152,6 +152,20 @@ h2 { font: 400 22px/1.2 var(--display); margin: 0; }
 .dots i.on { background: var(--rasp); } .dots i.cur { background: var(--gold); }
 .page { padding: 8px 24px 24px; font-family: var(--book); font-size: var(--fs, 19px); line-height: 1.7; max-width: 680px; width: 100%; margin: 0 auto; flex: 1; }
 .page p { margin: 0 0 .8em; }
+.page .msg { width: fit-content; max-width: 82%; margin: 0 0 .5em; padding: .45em .8em; line-height: 1.5; border-radius: 18px 18px 18px 4px; background: var(--rasp-soft); break-inside: avoid; }
+.page .msg.r { margin-left: auto; border-radius: 18px 18px 4px 18px; background: var(--cream-2); }
+.page .msg + p:not(.msg) { margin-top: 1em; }
+.page .msg .w:hover:not(.hit) { background: #fff; }
+.page .msg .from { display: block; font: 700 12px/1.6 var(--ui); color: var(--rasp-deep); }
+.page .slip { margin: 1em 0; padding: .8em 1em; background: #fff; border: 1.5px dashed var(--pink); border-radius: 14px; }
+.page .slip p { margin: 0 0 .35em; }
+.page .slip p:last-child { margin-bottom: 0; }
+.page .tbl { overflow-x: auto; padding: .3em .8em; }
+.page .tbl table { border-collapse: collapse; width: 100%; line-height: 1.45; font-size: .92em; }
+.page .tbl td { padding: .45em .5em; vertical-align: top; }
+.page .tbl tr + tr td { border-top: 1px solid var(--pink); }
+.page .again { margin-top: 1.4em; break-inside: avoid; }
+.page .again button { font: 600 13px var(--ui); min-height: 44px; }
 .page .pno { font: 600 12px var(--ui); color: #8a5a52; margin-bottom: 8px; }
 .w { cursor: pointer; border-radius: 5px; padding: 0 1px; margin: 0 -1px; }
 .w:hover { background: var(--rasp-soft); }

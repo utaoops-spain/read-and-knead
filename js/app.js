@@ -663,10 +663,12 @@ async function bookScreen(id) {
    The day being read goes to the AI first, right here; everything else is done by the oven (see below), chapter by chapter. */
 const pending = new Map(); // photos still being saved: slice id → job
 let saveChain = Promise.resolve(); // one photo at a time: shrinking many at once freezes the screen
+// what a recognised photo puts into its page; chat marks messages, notes and tables among the paragraphs
+const pageText = (o, number) => ({ number: o.number ?? number ?? null, paragraphs: o.paragraphs, chat: o.chat, empty: !o.paragraphs.length });
 const photoPage = (pid, old, ph) => {
   const o = ph && ph.ocr, p = Object.assign({ number: null, paragraphs: [], words: [], tr: [] }, old || {}, { photo: pid });
   if (ph && ph.driveId) p.photoDrive = ph.driveId;
-  if (o && !p.paragraphs.length) Object.assign(p, { number: o.number ?? null, paragraphs: o.paragraphs, empty: !o.paragraphs.length });
+  if (o && !p.paragraphs.length) Object.assign(p, pageText(o));
   if (ph && ph.words && !(p.words || []).length) p.words = ph.words;
   return p;
 };
@@ -927,12 +929,17 @@ function ocrPhoto(photoId, title, opts = {}) {
       ocrActive++;
       try {
         const ph = await db.get('photos', photoId);
-        if (ph && ph.ocr) return resolve(ph.ocr);
+        if (ph && ph.ocr && !opts.again) return resolve(ph.ocr);
         if (!ph || !ph.blob) throw new GeminiError('Фото не найдено на устройстве.', 'photo');
         let res = await ocrPage(await fileToPart(ph.blob, 1400), title, ask);
         // nothing found is usually a failed reading (busy model, a backup AI that can't see photos): try once more, bigger
         if (!res.paragraphs.length) res = await ocrPage(await fileToPart(ph.blob, 2000), title, Object.assign({ retry: true }, ask));
-        if (res.paragraphs.length) await db.update('photos', photoId, (cur) => cur && Object.assign({}, cur, { ocr: res }));
+        // a messenger chat, a note or a table: easy to mix up, so read the page once more, carefully. The first reading stays if this one fails or loses text
+        if (res.chat) {
+          const size = (x) => x.paragraphs.join(' ').length;
+          try { const fine = await ocrPage(await fileToPart(ph.blob, 2000), title, Object.assign({ chat: true }, ask)); if (size(fine) > size(res) * .6) res = fine; } catch {}
+        }
+        if (res.paragraphs.length) await db.update('photos', photoId, (cur) => cur && Object.assign({}, cur, { ocr: res }, opts.again ? { words: null } : {}));
         resolve(res);
       } catch (e) { reject(e); } finally { ocrActive--; ocrNext(); }
     };
@@ -1070,7 +1077,7 @@ async function bakeStep(b, s) {
           await db.put('photos', { id: pid, sliceId: s.id, blob, driveId: page.photoDrive });
         }
         const res = await ocrPhoto(pid, b.title, { quiet: true, notes: notesOf(b) });
-        await write(page, (p) => ((p.paragraphs || []).length ? {} : { number: res.number ?? p.number ?? null, paragraphs: res.paragraphs, empty: !res.paragraphs.length }));
+        await write(page, (p) => ((p.paragraphs || []).length ? {} : pageText(res, p.number)));
         baked(page.photo, res.paragraphs.length ? 'text' : 'words');
       } catch (e) { return count(page, e); }
     }));
@@ -1218,6 +1225,7 @@ async function reader(id, n) {
     startAtEnd = d < 0 && paged(); scr = 0; turn(d); if (!paged()) scrollTo(0, 0);
   }
   let photoUrl = null;
+  const againBusy = new Set(); // pages being recognised again at the reader's request
   // progress dots: read / current / ahead; pages not prepared yet are faded
   function drawDots() { const el = $('#dots'); if (el) el.innerHTML = s.pages.map((_, i) => `<i class="${i < pos ? 'on' : i === pos ? 'cur' : ''}${hasWords(i) ? '' : ' wait'}"></i>`).join(''); }
   function drawPage() {
@@ -1231,7 +1239,7 @@ async function reader(id, n) {
       const ag = $('#ocragain');
       if (ag) ag.addEventListener('click', async () => {
         const fresh = (await db.get('slices', s.id)) || s, pages = fresh.pages.slice();
-        pages[pos] = Object.assign({}, pages[pos], { empty: false, paragraphs: [], words: [], tr: [] });
+        pages[pos] = Object.assign({}, pages[pos], { empty: false, paragraphs: [], chat: undefined, words: [], tr: [] });
         if (pages[pos].photo) { const ph = await db.get('photos', pages[pos].photo); if (ph) await db.put('photos', Object.assign({}, ph, { ocr: null, words: null })); }
         s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
         ocrWait.delete(pos); drawPage(); ocrFor(pos, true).catch((e) => { ocrErr.set(pos, e); drawPage(); });
@@ -1241,19 +1249,25 @@ async function reader(id, n) {
       return;
     }
     let html = `<div class="pno">${page.number ? 'стр. ' + page.number : r.from ? 'стр. ' + (r.from + pos) : ''}</div>`;
+    const tappable = (text, pi) => sentencesOf(text).map((sent) => {
+      const si = sentences.length, toks = []; let out = '';
+      sentences.push({ text: sent.trim(), toks, pi });
+      for (const m of sent.matchAll(tokenRe)) {
+        if (m[1]) { const ti = toks.length; toks.push(m[1]); out += `<span class="w${seen.has(m[1].toLowerCase()) ? ' seen' : ''}" data-s="${si}" data-t="${ti}">${esc(m[1])}</span>`; }
+        else out += esc(m[2]);
+      }
+      return out;
+    }).join('');
     page.paragraphs.forEach((para, pi) => {
-      html += '<p>';
-      sentencesOf(para).forEach((sent) => {
-        const si = sentences.length, toks = [];
-        sentences.push({ text: sent.trim(), toks, pi });
-        for (const m of sent.matchAll(tokenRe)) {
-          if (m[1]) { const ti = toks.length; toks.push(m[1]); html += `<span class="w${seen.has(m[1].toLowerCase()) ? ' seen' : ''}" data-s="${si}" data-t="${ti}">${esc(m[1])}</span>`; }
-          else html += esc(m[2]);
-        }
-      });
-      html += '</p>';
+      const x = page.chat && page.chat[pi], prev = x && page.chat[pi - 1];
+      if (!x) html += `<p>${tappable(para, pi)}</p>`;
+      else if (x.kind === 'note') html += `<div class="slip">${para.split('\n').map((l) => (l.trim() ? `<p>${tappable(l, pi)}</p>` : '')).join('')}</div>`;
+      else if (x.kind === 'table') html += `<div class="slip tbl"><table>${para.split('\n').map((r) => `<tr>${r.split(' | ').map((c) => `<td>${c.trim() ? tappable(c, pi) : ''}</td>`).join('')}</tr>`).join('')}</table></div>`;
+      else html += `<p class="msg ${x.side === 'r' ? 'r' : 'l'}">${x.from && !(prev && prev.from === x.from && prev.side === x.side) ? `<span class="from">${esc(x.from)}</span>` : ''}${tappable(para, pi)}</p>`;
     });
+    if (page.photo || page.photoDrive) html += `<div class="again"><button class="linkish" id="again" ${againBusy.has(pos) ? 'disabled' : ''}>${againBusy.has(pos) ? 'Распознаём заново…' : 'Текст с ошибками? Распознать страницу заново'}</button></div>`;
     $('#page').innerHTML = html;
+    const ag = $('#again'); if (ag) ag.addEventListener('click', () => readAgain(pos));
     $('#ptitle').textContent = `${unit(b, n, true)} · стр. ${pos + 1} из ${s.pages.length}`;
     drawDots();
     layout();
@@ -1287,7 +1301,7 @@ async function reader(id, n) {
       const res = await ocrPhoto(p.photo || 'd:' + p.photoDrive, b.title, { priority: !!priority, onWait: (sec) => { waitTill.set(i, Date.now() + sec * 1000); if (i === pos) markReady(); } });
       const fresh = (await db.get('slices', s.id)) || s;
       const pages = fresh.pages.slice();
-      pages[i] = Object.assign({}, pages[i], { number: res.number ?? pages[i].number ?? null, paragraphs: res.paragraphs, empty: !res.paragraphs.length });
+      pages[i] = Object.assign({}, pages[i], pageText(res, pages[i].number));
       s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
       glossStart.delete(i);
       if (i === pos && alive) { drawPage(); markReady(); }
@@ -1301,6 +1315,28 @@ async function reader(id, n) {
       if (i === pos && alive) { drawPage(); markReady(); }
     });
     return pr;
+  }
+  // the reader sees that the text is wrong: read the photo again. The old text stays until the new one is here
+  async function readAgain(i) {
+    if (againBusy.has(i)) return;
+    againBusy.add(i); drawPage();
+    try {
+      const p = s.pages[i], blob = await photoBlob(i);
+      if (!blob) throw new GeminiError(sync.state.enabled ? 'Фото этой страницы лежит в Google Drive — войди в Google, чтобы его загрузить.' : 'Фото этой страницы нет на этом устройстве.', 'photo');
+      const pid = p.photo || 'd:' + p.photoDrive;
+      const res = await ocrPhoto(pid, b.title, { priority: true, again: true });
+      if (!res.paragraphs.length) throw new GeminiError('Нейросеть не нашла текста на фото. Оставили прежний.', 'empty');
+      // words and translations of the old text may still be on their way: let them land first, then replace everything
+      await Promise.allSettled([glossWait.get(i), trWait.get(i)]);
+      const fresh = (await db.get('slices', s.id)) || s, pages = fresh.pages.slice();
+      pages[i] = Object.assign({}, pages[i], pageText(res, pages[i].number), { words: [], tr: [], gl: [], gv: null, fv: null, filled: false });
+      s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
+      await db.update('photos', pid, (cur) => cur && Object.assign({}, cur, { words: null }));
+      wordJobs.delete(pid); trWait.delete(i); trErr.delete(i); glossErr.delete(i); fillErr.delete(i); tries.delete('g' + i);
+      if (alive) { if (i === pos) closeSheet(); toast('Страница распознана заново'); }
+    } catch (e) { if (alive) toast(errMsg(e)); }
+    againBusy.delete(i);
+    if (alive) { if (i === pos) { scr = 0; drawPage(); markReady(); } prefetch(); }
   }
   const waitTill = new Map();
   // the end of the previous page: the story the model needs to pick the right sense

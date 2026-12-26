@@ -341,13 +341,43 @@ export const notesOf = (b) => (b ? [b.summary ? 'Краткое содержан
 export function setBookNotes(b) { bookNotes = notesOf(b); }
 const intro = (book, notes = bookNotes) => `Ты помогаешь русскоязычному читателю (уровень английского A2–B1) читать книгу на английском${book ? ` «${book}»` : ''}.${notes ? `\nО книге:\n${notes}\nТермины и выражения из этого списка переводи именно так, как в нём сказано.` : ''}`;
 
-// photo → just the text (short answer, fast)
+// photo → just the text (short answer, fast). Messenger chats come back as separate messages with their side,
+// and a page that has them is read once more, bigger and more carefully (opts.chat)
 export async function ocrPage(imagePart, book, opts = {}) {
+  const { chat, retry, ...ask } = opts;
   const t = await call([{ text: `${intro(book, opts.notes)}
 На фото — страница книги. Перепиши текст точно: без перевода и исправлений, без колонтитулов и номера страницы, слова с переносом через дефис склей, сохрани абзацы и диалоговые тире. Подписи к картинкам и текст в рамочках — отдельными абзацами в том месте, где они стоят.
-Верни JSON: {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац", ...]}
-Если на фото нет страницы книги — верни пустой список.${opts && opts.retry ? '\nВнимательно: если на фото есть хоть какой-то текст книги, перепиши его, даже если фото нечёткое или под углом.' : ''}` }, imagePart], Object.assign({ timeout: 90000, think: 'minimal' }, opts));
-  return { number: t && t.number, paragraphs: ((t && t.paragraphs) || []).map((x) => String(x).trim()).filter(Boolean) };
+- Страница может быть снята под углом или изогнута: веди каждую строку по её наклону, не перескакивай на соседнюю.
+- Если сбоку в кадр попал край соседней страницы с обрезанными строками, пропусти его целиком. Если видны две страницы полностью — сначала вся левая, потом вся правая.
+- На странице может быть переписка из мессенджера, SMS или чата: пузыри, рамки, цветные плашки, сообщения слева и справа или строки с именами. Одно сообщение (один пузырь) — один элемент списка, со всеми его строками. Иди сверху вниз по порядку сообщений и никогда не соединяй текст из разных пузырей, даже если они стоят на одной высоте. Обычный текст до и после переписки — обычные абзацы.
+- Сообщение записывай не строкой, а объектом {"msg": "текст сообщения", "side": "left" или "right" — у какого края страницы оно стоит ("" — если сторон нет), "from": "имя отправителя, если оно напечатано отдельно от текста, иначе пустая строка"}. Имя внутри самого сообщения оставь в "msg". Время, дату и галочки о прочтении не переписывай, эмодзи оставь, картинки пропусти.
+- Обычный диалог в кавычках (“…”, ‘…’) или через тире — это НЕ переписка; кавычки оставь как в книге.
+- Записка, письмо, открытка, список, меню, рецепт, объявление, вывеска — текст, который в книге выделен рамкой, фоном или рукописным шрифтом как отдельный предмет: один объект {"note": "весь текст записки"}, строки внутри разделяй переводом строки \\n там, где новая строка важна (обращение, пункт списка, подпись); просто перенесённые по ширине строки склей.
+- Таблица, расписание, анкета: один объект {"table": [["ячейка", "ячейка"], ["ячейка", "ячейка"]]} — по строкам, пустую ячейку пиши как "".
+Верни JSON: {"number": номер страницы, если виден, иначе null, "paragraphs": ["абзац", {"msg": "...", "side": "left", "from": ""}, {"note": "..."}, ...]}
+Если на фото нет страницы книги — верни пустой список.${retry ? '\nВнимательно: если на фото есть хоть какой-то текст книги, перепиши его, даже если фото нечёткое или под углом.' : ''}${chat ? '\nНа этой странице точно есть переписка, записка или таблица. Сначала найди все её части и их порядок сверху вниз, потом перепиши каждую отдельно и проверь, что получился связный текст.' : ''}` }, imagePart], Object.assign({ timeout: 90000, think: chat ? 'low' : 'minimal' }, ask));
+  return Object.assign({ number: t && t.number }, splitChat(t && t.paragraphs));
+}
+// the answer's paragraphs → plain strings (everything else in the app works with them) + who stands where:
+// chat[i] is 0 for ordinary text, { side: 'l' | 'r', from } for a message, { kind: 'note' } for a note (lines split by \n)
+// or { kind: 'table' } (rows split by \n, cells by ' | '); no chat at all on ordinary pages
+export function splitChat(list) {
+  const paragraphs = [], chat = [];
+  (Array.isArray(list) ? list : []).forEach((x) => {
+    if (x && typeof x === 'object' && (x.note || x.table)) {
+      const line = (c) => String(c ?? '').replace(/\s*[|\n]\s*/g, ' ').trim();
+      const body = x.table ? (Array.isArray(x.table) ? x.table : []).map((r) => (Array.isArray(r) ? r : [r]).map(line).join(' | ')).filter((r) => /[^\s|]/.test(r)).join('\n')
+        : (Array.isArray(x.note) ? x.note.join('\n') : String(x.note)).replace(/\\n/g, '\n').trim();
+      if (body) { paragraphs.push(body); chat.push({ kind: x.table ? 'table' : 'note' }); }
+      return;
+    }
+    const isMsg = !!x && typeof x === 'object';
+    const text = String((isMsg ? x.msg || x.text : x) || '').trim();
+    if (!text) return;
+    paragraphs.push(text);
+    chat.push(isMsg ? { side: /^r/i.test(x.side || '') ? 'r' : 'l', from: String(x.from || '').trim() } : 0);
+  });
+  return chat.some(Boolean) ? { paragraphs, chat } : { paragraphs };
 }
 export async function shrink(file, maxSide = 1600) {
   const bmp = await createImageBitmap(file);
