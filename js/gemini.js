@@ -354,6 +354,8 @@ export async function shrink(file, maxSide = 1600) {
   if (bmp.close) bmp.close();
   return new Promise((r) => c.toBlob(r, 'image/jpeg', 0.85));
 }
+// small preview for the list of photos: full-size pictures there make the screen freeze
+export const thumbnail = (file) => shrink(file, 320);
 
 // photo of a page → text, paragraph translations and every word, so later taps need no requests
 export async function readPage(imagePart, book, opts) {

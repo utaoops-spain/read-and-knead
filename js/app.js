@@ -1,6 +1,6 @@
 import { db, uid } from './db.js';
 import { lookup, DICT } from './dict.js';
-import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, summarizeBook, ocrPage, shrink, explain, translateSentence, GeminiError } from './gemini.js';
+import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, summarizeBook, ocrPage, shrink, thumbnail, explain, translateSentence, GeminiError } from './gemini.js';
 import * as sync from './sync.js';
 import { readEpub, paginate } from './epub.js';
 import { wordText, setText, wordCard, setCard, shareImage, shareText } from './share.js';
@@ -132,6 +132,7 @@ async function nextAction(b) {
   if (st.done) return { st, label: 'Книга съедена — открыть торт', href: `#/book/${b.id}` };
   const s = st.byN.get(st.cur);
   if (b.source === 'epub') return { st, label: 'Читать кусочек', href: `#/read/${b.id}/${st.cur}` };
+  if (isShot(s)) return { st, label: 'Читать кусочек', sub: shotText(s), href: `#/upload/${b.id}/${st.cur}` };
   if (isPaper(b) && !(s && s.status === 'ready')) return { st, label: 'Читать кусочек', href: `#/paper/${b.id}/${st.cur}` };
   if (s && s.status === 'ready') return { st, label: 'Читать кусочек', href: `#/read/${b.id}/${st.cur}` };
   return { st, label: 'Отрезать кусочек', sub: isAdvent(b) ? `сфотографировать главу дня ${st.cur}` : `сфотографировать ${label(b, st.cur)}`, href: `#/upload/${b.id}/${st.cur}` };
@@ -152,6 +153,9 @@ async function epubSlice(b, n) {
 }
 
 /* ---------- paper book: she reads her own copy, the app keeps the plan, the words and the stats ---------- */
+// photographed, but not opened for reading yet: more photos can still be added
+const isShot = (s) => !!(s && s.status === 'photos');
+const shotText = (s) => `Сфотографирован · ${s.pages.length} ${plural(s.pages.length, 'страница', 'страницы', 'страниц')}`;
 const isPaper = (b) => b.mode === 'paper' || !!b.paper;
 async function paperScreen(id, n) {
   n = +n;
@@ -164,7 +168,7 @@ async function paperScreen(id, n) {
   const wid = (word, d) => id + ':' + hashStr(boxWord(word, d)).toString(36);
   const readCount = () => Object.keys(s.pagesRead || {}).length;
   const draw = async () => {
-    const box = new Set((await db.byBook('words', id)).map((w) => w.id));
+    const allW = await db.all('words'), box = new Set(allW.map((w) => w.id)), boxKeys = new Set(allW.map((w) => String(w.word || w.phrase || '').toLowerCase()));
     const looked = s.looked || [];
     app.innerHTML = `<div class="screen">
       <header class="top band"><a class="icon-btn" href="#/book/${id}" aria-label="К книге">${I.back}</a><div class="grow"><div class="sub">${esc(b.title)} · ${unit(b, n)} из ${count}</div><h1>${isAdvent(b) ? 'День ' + n : `Стр. ${r.from}–${r.to}`}</h1></div></header>
@@ -178,7 +182,7 @@ async function paperScreen(id, n) {
           <div id="pline"></div>
           <div id="pres"></div>
         </section>
-        ${looked.length ? `<section class="stack" style="gap:8px"><div class="small muted" style="font-weight:700">Смотрела в этом кусочке</div><div class="chips">${looked.map((x, i) => `<button class="chip" data-l="${i}">${box.has(wid(x.word, x.d)) ? I.check : ''}${esc(x.word)}</button>`).join('')}</div></section>` : ''}
+        ${looked.length ? `<section class="stack" style="gap:8px"><div class="small muted" style="font-weight:700">Смотрела в этом кусочке</div><div class="chips">${looked.map((x, i) => `<button class="chip" data-l="${i}">${box.has(wid(x.word, x.d)) || boxKeys.has(boxWord(x.word, x.d)) ? I.check : ''}${esc(x.word)}</button>`).join('')}</div></section>` : ''}
         <section class="card stack" style="gap:10px">
  ${isAdvent(b) ? '' : `<div class="small muted">${readCount() ? `Прочитано ${readCount()} из ${r.to - r.from + 1} стр. этого кусочка` : 'Читаешь в своей книге — слова добавляй сюда'}</div>`}
           ${isAdvent(b) ? '' : `<div class="row" style="gap:8px;align-items:stretch"><input id="pto" type="number" inputmode="numeric" min="${r.from}" max="${b.totalPages}" placeholder="Дочитала до стр." style="flex:1;min-width:0"><button class="btn ghost" id="psave" style="flex:none">Записать</button></div>`}
@@ -188,7 +192,7 @@ async function paperScreen(id, n) {
     const res = $('#pres');
     const showRes = () => {
       if (!shown) { res.innerHTML = ''; return; }
-      const { word, d } = shown, w2 = wid(word, d), inBox = box.has(w2);
+      const { word, d } = shown, w2 = wid(word, d), inBox = box.has(w2) || boxKeys.has(boxWord(word, d));
       res.innerHTML = `<div class="paper-res stack" style="gap:8px">
         <div class="phrase" lang="en">${esc(d.phrase || word)}</div>
         ${d.lemma && d.lemma.toLowerCase() !== String(d.phrase || word).toLowerCase() ? `<div class="lemma">от <b lang="en">${esc(d.lemma)}</b>${d.lemma_ru ? ' — ' + esc(d.lemma_ru) : ''}${d.kind ? ' · ' + esc(d.kind) : ''}</div>` : d.kind ? `<div class="lemma">${esc(d.kind)}${d.lemma_ru && d.lemma_ru !== d.meaning ? ' · ' + esc(d.lemma_ru) : ''}</div>` : ''}
@@ -383,7 +387,7 @@ async function shelf() {
       <div class="row" style="justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:2px 8px"><h2 style="margin:0">Календарь чтения</h2><span class="small muted cal-streak">${streak ? `${streak} ${plural(streak, 'день', 'дня', 'дней')} подряд` : 'Сегодня ещё не читали'}</span></div>
       <div class="wk-row">${cells}</div></button>`;
   }
-  const ss = sync.state, offline = sync.available() && ss.enabled && !sync.signedIn() && ss.status !== 'syncing';
+  const ss = sync.state, offline = sync.available() && sync.needsHelp();
   const syncChip = offline && ss.dirty
     ? `<div class="syncbar warn" role="status"><span>${I.cloud}Не сохранено в Google Drive</span><button class="btn" id="syncb">Сохранить</button></div>`
     : offline ? `<button class="btn ghost block" id="syncb">${I.cloud}Синхронизировать с Google Drive</button>` : '';
@@ -544,7 +548,7 @@ async function newBook() {
     // the book's text stays on the device, and goes to Google Drive so the other device can open it too
     if (how === 'epub') {
       await db.put('photos', { id: 'epub:' + b.id, pages: epub.pages });
-      sync.uploadPhoto(new Blob([JSON.stringify(epub.pages)], { type: 'application/json' }), 'epub-' + b.id + '.json').then(async (driveId) => { if (driveId) { const cur = await db.get('books', b.id); if (cur) db.put('books', Object.assign({}, cur, { textDrive: driveId })); } }).catch(() => {});
+      sync.pushPhotos();
     }
     go('#/book/' + b.id);
   });
@@ -613,13 +617,13 @@ async function bookScreen(id) {
     for (let k = 1; k <= st.count; k++) {
       const s = st.byN.get(k);
       const isNow = k === st.cur;
-      if (!showAll && !isNow && !(s && s.status === 'read') && k > st.cur + 2) continue;
-      const status0 = b.source === 'epub' ? (s && s.status === 'read' ? 'Съеден' : isNow ? 'Готов к чтению' : 'Впереди') : isPaper(b) && !(s && s.status === 'ready') ? (s && s.status === 'read' ? 'Съеден' : s && Object.keys(s.pagesRead || {}).length ? `Начат · ${Object.keys(s.pagesRead).length} стр.` : isNow ? 'Читаю в книге' : 'Впереди') : s && s.skipped ? 'Отмечен прочитанным' : isNow ? (s && s.status === 'ready' ? 'Готов к чтению' : 'Ещё не сфотографирован') : s && s.status === 'read' ? 'Съеден' : s && s.status === 'ready' ? 'Готов к чтению' : 'Впереди';
-      const href = b.source === 'epub' ? `#/read/${id}/${k}` : isPaper(b) && !(s && (s.status === 'ready' || (s.status === 'read' && (s.pages || []).some((p) => p && p.paragraphs)))) ? `#/paper/${id}/${k}` : s && !s.skipped && (s.status === 'ready' || s.status === 'read') ? `#/read/${id}/${k}` : `#/upload/${id}/${k}`;
+      if (!showAll && !isNow && !(s && ['read', 'ready', 'photos'].includes(s.status)) && k > st.cur + 2) continue;
+      const status0 = b.source === 'epub' ? (s && s.status === 'read' ? 'Съеден' : isNow ? 'Готов к чтению' : 'Впереди') : isShot(s) ? shotText(s) : isPaper(b) && !(s && s.status === 'ready') ? (s && s.status === 'read' ? 'Съеден' : s && Object.keys(s.pagesRead || {}).length ? `Начат · ${Object.keys(s.pagesRead).length} стр.` : isNow ? 'Читаю в книге' : 'Впереди') : s && s.skipped ? 'Отмечен прочитанным' : isNow ? (s && s.status === 'ready' ? 'Готов к чтению' : 'Ещё не сфотографирован') : s && s.status === 'read' ? 'Съеден' : s && s.status === 'ready' ? 'Готов к чтению' : 'Впереди';
+      const href = b.source === 'epub' ? `#/read/${id}/${k}` : isShot(s) ? `#/upload/${id}/${k}` : isPaper(b) && !(s && (s.status === 'ready' || (s.status === 'read' && (s.pages || []).some((p) => p && p.paragraphs)))) ? `#/paper/${id}/${k}` : s && !s.skipped && (s.status === 'ready' || s.status === 'read') ? `#/read/${id}/${k}` : `#/upload/${id}/${k}`;
       const daily = everyOf(b) === 1, due = daily ? null : dueDate(b, st, k), later = due && due > today0();
       const pre = isNow ? (later ? 'Следующий · ' : 'Сегодня · ') : '';
       const title = isAdvent(b) ? `${pre}День ${k}` : `${pre}${label(b, k)}`;
-      const status = due && !(s && s.status === 'read') && k >= st.cur ? (isNow ? (later ? shortDate(due) + ' · можно и раньше' : status0) : shortDate(due)) : status0;
+      const status = due && !(s && s.status === 'read') && k >= st.cur ? (isNow ? (later ? shortDate(due) + ' · можно и раньше' : status0) : shortDate(due) + (s && ['ready', 'photos'].includes(s.status) ? ' · ' + status0.toLowerCase() : '')) : status0;
       rows.push({ k, html: `<a class="slice-row${isNow ? ' now' : s && s.status === 'read' ? ' done' : ''}" href="${href}"><div class="n">${k}</div><div class="grow"><div style="font-weight:700">${title}</div><div class="small muted">${status}</div></div>${I.next.replace('<svg', '<svg width="20" height="20"')}</a>` });
     }
     rows.sort((x, y) => (x.k === st.cur ? -1 : y.k === st.cur ? 1 : x.k > st.cur && y.k > st.cur ? x.k - y.k : y.k - x.k));
@@ -651,89 +655,252 @@ async function bookScreen(id) {
   draw();
 }
 
-/* upload: photos live in memory until recognised */
-const pending = new Map();
+/* upload: every photo is saved to the book as soon as it is taken, so any number of days can be photographed ahead.
+   Order of work: shrink → this device → Google Drive (when signed in) → recognition.
+   Only the day being read goes to the AI here; days ahead are recognised when the reader gets to them. */
+const pending = new Map(); // photos still being saved: slice id → job
+let saveChain = Promise.resolve(); // one photo at a time: shrinking many at once freezes the screen
+const photoPage = (pid, old, ph) => {
+  const o = ph && ph.ocr, p = Object.assign({ number: null, paragraphs: [], words: [], tr: [] }, old || {}, { photo: pid });
+  if (ph && ph.driveId) p.photoDrive = ph.driveId;
+  if (o && !p.paragraphs.length) Object.assign(p, { number: o.number ?? null, paragraphs: o.paragraphs, empty: !o.paragraphs.length });
+  if (ph && ph.words && !(p.words || []).length) p.words = ph.words;
+  return p;
+};
+// write the photos of a job into its slice, in the order shown on the screen
+let shotChain = Promise.resolve(); // in turn, so an older order never lands after a newer one
+function saveShots(job, status) { const r = shotChain.then(() => writeShots(job, status)); shotChain = r.catch(() => {}); return r; }
+async function writeShots(job, status = 'photos') {
+  const kept = job.files.filter((f) => f.saved);
+  const phs = new Map();
+  for (const f of kept) phs.set(f.pid, await db.get('photos', f.pid));
+  if (!kept.length) { const s = await db.get('slices', job.sid); if (isShot(s)) await db.remove('slices', job.sid, job.bookId); return; }
+  await db.update('slices', job.sid, (cur) => {
+    if (cur && !isShot(cur) && status === 'photos' && !cur.skipped && (cur.pages || []).length) return; // already being read
+    const old = new Map(((cur && cur.pages) || []).map((p) => [p.photo, p]));
+    const next = Object.assign({ createdAt: Date.now(), pos: 0 }, cur || {}, { id: job.sid, bookId: job.bookId, n: job.n, status, pages: kept.map((f) => photoPage(f.pid, old.get(f.pid), phs.get(f.pid))) });
+    if (next.skipped) { delete next.skipped; delete next.readAt; }
+    return next;
+  });
+}
+// photos taken before days were saved right away: they stayed on the device without a day — give them back
+async function recoverPhotos() {
+  if (localStorage.getItem('readknead.shots') === '1') return 0;
+  const books = new Set((await db.all('books')).map((b) => b.id)), have = new Set((await db.raw('slices')).map((s) => s.id));
+  const lost = new Map();
+  for (const key of await db.keys('photos')) {
+    const m = /^([^:]+):(\d+):/.exec(key);
+    if (!m || !books.has(m[1]) || have.has(m[1] + ':' + m[2])) continue;
+    const ph = await db.get('photos', key), sid = m[1] + ':' + m[2];
+    if (!ph || !ph.blob) continue;
+    if (!lost.has(sid)) lost.set(sid, { id: sid, bookId: m[1], n: +m[2], status: 'photos', pos: 0, createdAt: Date.now(), updatedAt: 1, pages: [] });
+    lost.get(sid).pages.push(photoPage(key, null, ph));
+  }
+  for (const s of lost.values()) {
+    if (s.pages.every((p) => +p.number)) s.pages.sort((x, y) => x.number - y.number);
+    await db.putAsIs('slices', s);
+  }
+  localStorage.setItem('readknead.shots', '1');
+  return lost.size;
+}
 async function upload(id, n) {
-  useBook(await db.get('books', id));
   const b = await db.get('books', id);
   if (!b) return go('#/');
+  useBook(b);
   n = +n;
-  const key = id + ':' + n;
-  const existing = await db.get('slices', `${id}:${n}`);
-  if (existing && !existing.skipped && existing.pages && existing.pages.length && !pending.has(key)) return go(`#/read/${id}/${n}`);
-  const job = pending.get(key) || { files: [], sel: -1, pages: [], doneCount: 0, running: false, error: '', wait: 0, started: 0, batch: '' };
-  pending.set(key, job);
-  const draw = () => {
-    const total = job.files.length, ready = job.pages.filter(Boolean).length;
-    app.innerHTML = `<div class="screen">
+  const sid = `${id}:${n}`, here = `#/upload/${id}/${n}`;
+  const existing = await db.get('slices', sid);
+  if (existing && !existing.skipped && !isShot(existing) && existing.pages && existing.pages.length) return go(`#/read/${id}/${n}`);
+  const st = await bookState(b);
+  const now = n <= st.cur; // the day being read; later days only keep their photos
+  let nextFree = 0;
+  for (let k = n + 1; k <= st.count; k++) { const s = st.byN.get(k); if (!s || !(s.status === 'read' || (s.pages || []).length)) { nextFree = k; break; } }
+  let job = pending.get(sid);
+  if (!job) {
+    job = { sid, bookId: id, n, sel: -1, running: false, error: '', files: [] };
+    if (isShot(existing)) job.files = existing.pages.map((p) => ({ pid: p.photo, saved: true, drive: p.photoDrive || null, done: !!(p.paragraphs || []).length, ready: !!(p.words || []).length }));
+  }
+  const urls = new Map(); // previews of this visit
+  const shown = () => location.hash === here && !!$('#shots');
+  const left = () => job.files.filter((f) => !f.saved && !f.bad).length;
+
+  // the preview: from the device, or from Google Drive on another device
+  async function loadThumb(f) {
+    if (urls.has(f.pid)) return;
+    let ph = await db.get('photos', f.pid);
+    if (!ph && f.drive) {
+      const blob = await sync.downloadPhoto(f.drive).catch(() => null);
+      if (blob) { ph = { id: f.pid, sliceId: sid, blob, driveId: f.drive }; await db.put('photos', ph); }
+    }
+    if (ph && ph.blob && !ph.thumb) { const thumb = await thumbnail(ph.blob).catch(() => null); if (thumb) ph = (await db.update('photos', f.pid, (c) => c && Object.assign({}, c, { thumb }))) || ph; }
+    if (ph && ph.driveId) f.drive = ph.driveId;
+    if (ph && ph.ocr) f.done = true;
+    if (ph && ph.words) f.ready = true;
+    if (ph && ph.thumb && !urls.has(f.pid)) urls.set(f.pid, URL.createObjectURL(ph.thumb));
+    patch();
+  }
+  function prepare(f, first) {
+    if (!now || f.ready || f.asked) return;
+    f.asked = true; f.err = null;
+    preparePhoto(f, b.title, first).then(async () => {
+      patch();
+      // the recognised text goes into the day too, so it reaches Drive and the other device
+      const ph = await db.get('photos', f.pid);
+      await db.update('slices', sid, (s) => isShot(s) ? Object.assign({}, s, { pages: s.pages.map((p) => (p.photo === f.pid ? photoPage(f.pid, p, ph) : p)) }) : undefined);
+    }, (e) => { f.err = e; f.asked = false; patch(); });
+  }
+  function save(f) {
+    f.bad = false; pending.set(sid, job);
+    saveChain = saveChain.then(async () => {
+      if (!job.files.includes(f)) return;
+      try {
+        const blob = await shrink(f.file), thumb = await thumbnail(blob);
+        if (!blob) throw new Error('Не получилось прочитать фото');
+        await db.put('photos', { id: f.pid, sliceId: sid, blob, thumb });
+        if (!job.files.includes(f)) { await db.drop('photos', f.pid); return; } // removed meanwhile
+        f.saved = true; f.file = null;
+        urls.set(f.pid, URL.createObjectURL(thumb));
+        await saveShots(job);
+        sync.pushPhotos();
+        prepare(f, job.files[0] === f);
+      } catch (e) { f.saved = false; f.bad = true; job.error = e && e.name === 'QuotaExceededError' ? 'На устройстве не хватает места для фото.' : 'Часть фото не сохранилась. Нажми на фото с «!» и повтори или убери его.'; }
+      if (!left() && pending.get(sid) === job && !job.files.some((x) => x.bad)) pending.delete(sid);
+      patch();
+    });
+  }
+  function add(list) {
+    picking(false);
+    const t = Date.now().toString(36);
+    const fresh = [...list].map((file, i) => ({ file, pid: `${sid}:${t}${String(i).padStart(3, '0')}${Math.random().toString(36).slice(2, 6)}`, saved: false, drive: null }));
+    if (!fresh.length) return;
+    // ask the browser not to clear the photos when the device is short of space
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    job.files.push(...fresh); job.error = ''; draw();
+    fresh.forEach(save);
+  }
+  // after choosing, the phone may take several seconds to hand the photos over (HEIC, iCloud): show that something is going on
+  let pickT;
+  function picking(on) {
+    clearTimeout(pickT);
+    const el = $('#picking'); if (el) el.hidden = !on;
+    if (on) pickT = setTimeout(() => picking(false), 60000);
+  }
+
+  function tile(f) {
+    if (f.bad) return ['bad', '!', 'не сохранилось'];
+    if (!f.saved) return ['saving', '<i class="spin"></i>', 'сохраняется'];
+    if (f.up) return ['up', I.cloud, 'отправляется в Google Drive'];
+    if (f.done) return ['', I.check, 'распознано'];
+    if (f.drive) return ['', I.cloud, 'в Google Drive'];
+    return ['', '', 'сохранено на устройстве'];
+  }
+  function panel() {
+    const total = job.files.length, saved = job.files.filter((f) => f.saved).length, inDrive = job.files.filter((f) => f.drive).length;
+    const done = job.files.filter((f) => f.done).length, ready = job.files.filter((f) => f.ready).length, first = job.files[0];
+    const online = sync.state.enabled && sync.signedIn();
+    const drive = online ? (inDrive < total ? `Отправляем в Google Drive: ${inDrive} из ${total}.` : 'Копии лежат в Google Drive.') : 'Фото сохранены на этом устройстве.';
+    const busy = left();
+    let title, k, text;
+    if (busy) { title = 'Сохраняем фото'; k = saved; text = 'Пока не закрывай приложение — это несколько секунд.'; }
+    else if (!now) { title = 'Фото сохранены'; k = online ? inDrive : saved; text = `${drive} Распознаем, когда дойдёшь до этого кусочка.`; }
+    else {
+      title = 'Собираем наполеон'; k = done;
+      text = (first.err ? 'Не получилось подготовить первую страницу: ' + esc(errMsg(first.err)) + ' ' : first.ready ? 'Первая страница готова. Остальные доготовятся, пока ты читаешь.' : first.done ? 'Текст первой страницы есть, разбираем слова…' : 'Распознаём текст…') + ` Разобрано ${ready} из ${total}. ${drive}`;
+    }
+    const live = busy || (now ? job.files.some((f) => f.asked && !f.ready) : online && inDrive < total);
+    return `${layersSVG(total, k)}
+      <div class="row" style="justify-content:space-between"><b>${title}</b><span style="color:var(--gold);font-weight:700;white-space:nowrap">${k} из ${total}</span></div>
+      <div class="bar${live ? ' live' : ''}"><i style="width:${Math.round(k / total * 100)}%"></i></div>
+      <div class="small muted">${text}</div>`;
+  }
+  // refresh states in place: the pictures and the buttons are not rebuilt, so nothing blinks or hangs
+  let panelHTML = '';
+  function patch() {
+    if (!shown()) return;
+    job.files.forEach((f, i) => {
+      const el = $(`.thumb[data-i="${i}"]`); if (!el) return;
+      const [cls, icon, say] = tile(f), img = $('img', el), url = urls.get(f.pid);
+      if (el.dataset.st !== cls + say) { el.dataset.st = cls + say; el.className = 'thumb ' + cls; $('.st', el).innerHTML = icon; el.setAttribute('aria-label', `Фото ${i + 1}, ${say}`); }
+      if (url && img.getAttribute('src') !== url) img.src = url;
+    });
+    const ov = $('#oven');
+    if (ov) { const h = panel(); if (h !== panelHTML) { panelHTML = h; ov.innerHTML = h; } }
+    const er = $('#uerr'); if (er) { er.hidden = !job.error; er.textContent = job.error; }
+    const busy = left() > 0, g = $('#go');
+    if (g) { g.disabled = busy || job.running; g.textContent = job.running ? 'Открываем…' : busy ? 'Сохраняем фото…' : now ? 'Читать' : 'Читать этот кусочек сейчас'; }
+    const c = $('#gd');
+    if (c) $('span', c).textContent = sync.state.enabled ? 'Синхронизировать с Google Drive' : 'Подключить Google Drive';
+    if (c) c.hidden = busy || !sync.available() || (sync.state.enabled && sync.signedIn());
+  }
+  function draw() {
+    if (location.hash !== here) return;
+    const total = job.files.length, sel = job.files[job.sel];
+    panelHTML = '';
+    app.innerHTML = `<div class="screen" id="shots">
       <header class="top band"><a class="icon-btn" href="#/book/${id}" aria-label="Назад">${I.back}</a><div class="grow"><h1>${unit(b, n, true)}</h1><div class="sub">${esc(b.title)}${isAdvent(b) ? '' : ' · ' + label(b, n)}</div></div></header><div class="scallop" aria-hidden="true"></div>
       <main class="wrap stack" style="padding-top:16px;padding-bottom:40px">
-        ${existing && existing.skipped ? `<div class="card stack"><b>${unit(b, n, true)} отмечен прочитанным</b><span class="muted small">Ты пропустила его или прочитала без приложения. Можно снять отметку или всё-таки сфотографировать страницы.</span><button class="btn ghost block" id="unmark">Снять отметку</button></div>` : ''}
+        ${existing && existing.skipped && !total ? `<div class="card stack"><b>${unit(b, n, true)} отмечен прочитанным</b><span class="muted small">Ты пропустила его или прочитала без приложения. Можно снять отметку или всё-таки сфотографировать страницы.</span><button class="btn ghost block" id="unmark">Снять отметку</button></div>` : ''}
         <p style="margin:0">Сфотографируй ${isAdvent(b) ? `страницы главы дня ${n}` : `страницы ${range(b, n).from}–${range(b, n).to}`} по порядку — по одной странице на фото, ровно и при хорошем свете.</p>
         ${total ? `<div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:2px 10px"><b>Страницы</b><span class="small muted">${total} фото · нажми, чтобы переставить</span></div>
-        <div class="thumbs">${job.files.map((f, i) => `<button class="thumb" data-i="${i}" aria-pressed="${job.sel === i}" aria-label="Фото ${i + 1}"><img src="${f.url}" alt=""><span class="num">${i + 1}</span>${f.done ? `<span class="ok">${I.check.replace('<svg', '<svg width="12" height="12" style="color:#fff"')}</span>` : ''}</button>`).join('')}</div>
-        ${job.sel >= 0 && !job.running ? `<div class="thumb-tools"><button class="btn ghost" id="ml" aria-label="Переставить раньше">${I.left}Раньше</button><button class="btn ghost" id="mr" aria-label="Переставить позже">Позже${I.right}</button><button class="btn ghost" id="rm">${I.trash}Убрать</button></div>` : ''}` : ''}
-        ${job.running ? '' : `<div class="grid2">
+        <div class="thumbs">${job.files.map((f, i) => `<button class="thumb" data-i="${i}" aria-pressed="${job.sel === i}"><img alt="" decoding="async"><span class="num">${i + 1}</span><span class="st"></span></button>`).join('')}</div>
+        ${sel ? `<div class="thumb-tools">${sel.bad ? '<button class="btn" id="again">Повторить</button>' : ''}<button class="btn ghost" id="ml" aria-label="Переставить раньше">${I.left}Раньше</button><button class="btn ghost" id="mr" aria-label="Переставить позже">Позже${I.right}</button><button class="btn ghost" id="rm">${I.trash}Убрать</button></div>` : ''}` : ''}
+        <div class="picking" id="picking" role="status" hidden><i class="spin" aria-hidden="true"></i>Ждём фото от устройства…</div>
+        <div class="grid2">
           <label class="btn">${I.camera}Снять<input type="file" accept="image/*" capture="environment" class="sr" id="cam"></label>
           <label class="btn ghost">${I.gallery}Из галереи<input type="file" accept="image/*" multiple class="sr" id="gal"></label>
-        </div>`}
-        ${total ? `<section class="oven" aria-live="polite">
-          ${layersSVG(total, job.files.filter((f) => f.done).length)}
-          <div class="row" style="justify-content:space-between"><b>Собираем наполеон</b><span style="color:var(--gold);font-weight:700;white-space:nowrap">${job.files.filter((f) => f.done).length} из ${total}</span></div>
-          <div class="bar"><i style="width:${Math.round(job.files.filter((f) => f.done).length / total * 100)}%"></i></div>
-          <div class="small muted">${job.files[0] && job.files[0].ready ? 'Первая страница готова — можно читать. Остальные доготовятся, пока ты читаешь.' : job.files[0] && job.files[0].err ? 'Не получилось подготовить первую страницу: ' + esc(errMsg(job.files[0].err)) : job.files[0] && job.files[0].done ? 'Текст первой страницы есть, разбираем слова…' : 'Распознаём текст…'} Распознано ${job.files.filter((f) => f.done).length} из ${total}, разобрано ${job.files.filter((f) => f.ready).length}.</div>
-        </section>` : ''}
-        ${job.error ? `<div class="err">${esc(job.error)}</div>` : ''}
+        </div>
+        ${total ? '<section class="oven" id="oven" aria-live="polite"></section>' : ''}
+        <div class="err" id="uerr" hidden></div>
+        ${total ? `<button class="btn ghost block" id="gd" hidden>${I.cloud}<span></span></button>` : ''}
         ${!total && !(existing && existing.skipped) ? `<button class="btn ghost block" id="mark">${I.check}Уже прочитано — отметить</button>` : ''}
-        ${!total ? '' : `<button class="btn block big" id="go" ${job.running || !(job.files[0].ready || job.files[0].err) ? 'disabled' : ''}>${job.running ? 'Открываем…' : job.files[0].ready || job.files[0].err ? 'Читать' : 'Готовим первую страницу…'}</button>`}
+        ${total && nextFree && !now ? `<a class="btn block big" href="#/upload/${id}/${nextFree}">Сфотографировать ${unit(b, nextFree)}</a>` : ''}
+        ${total ? `<button class="btn block${now ? ' big' : ' ghost'}" id="go"></button>` : ''}
+        ${total && nextFree && now ? `<a class="btn ghost block" href="#/upload/${id}/${nextFree}">Сфотографировать ${unit(b, nextFree)}</a>` : ''}
       </main></div>`;
-    const add = (fl) => {
-      const wasEmpty = !job.files.length;
-      for (const f of fl) {
-        const item = { file: f, url: URL.createObjectURL(f), pid: `${id}:${n}:${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, done: false };
-        job.files.push(item);
-        // save and start recognising right away, a few at a time
-        item.saved = shrink(f).then((blob) => db.put('photos', { id: item.pid, sliceId: `${id}:${n}`, blob })).then(() => {
-          preparePhoto(item, b.title, wasEmpty && job.files[0] === item).then(live, (e) => { item.err = e; live(); });
-          setTimeout(live, 50);
-        });
-      }
-      job.pages.length = job.files.length; job.error = ''; draw();
-    };
-    const cam = $('#cam'), gal = $('#gal');
-    if (cam) cam.addEventListener('change', (e) => add(e.target.files));
-    if (gal) gal.addEventListener('change', (e) => add(e.target.files));
+    ['#cam', '#gal'].forEach((q) => {
+      const el = $(q);
+      el.addEventListener('click', () => picking(true));
+      el.addEventListener('cancel', () => picking(false));
+      el.addEventListener('change', (e) => add(e.target.files));
+    });
     $$('.thumb').forEach((t) => t.addEventListener('click', () => { if (job.running) return; const i = +t.dataset.i; job.sel = job.sel === i ? -1 : i; draw(); }));
-    const swap = (d) => { const i = job.sel, j = i + d; if (j < 0 || j >= job.files.length) return; [job.files[i], job.files[j]] = [job.files[j], job.files[i]]; [job.pages[i], job.pages[j]] = [job.pages[j], job.pages[i]]; job.sel = j; draw(); };
-    if ($('#ml')) $('#ml').addEventListener('click', () => swap(-1));
-    if ($('#mr')) $('#mr').addEventListener('click', () => swap(1));
-    if ($('#rm')) $('#rm').addEventListener('click', () => { URL.revokeObjectURL(job.files[job.sel].url); job.files.splice(job.sel, 1); job.pages.splice(job.sel, 1); job.sel = -1; draw(); });
-    if ($('#read')) $('#read').addEventListener('click', () => go(`#/read/${id}/${n}`));
-    if ($('#mark')) $('#mark').addEventListener('click', async () => { await db.put('slices', { id: `${id}:${n}`, bookId: id, n, status: 'read', skipped: true, pages: [], readAt: Date.now() }); toast(`${unit(b, n, true)} отмечен прочитанным`); go('#/book/' + id); });
-    if ($('#unmark')) $('#unmark').addEventListener('click', async () => { await db.remove('slices', `${id}:${n}`, id); toast('Отметка снята'); go('#/book/' + id); });
-    if ($('#go')) $('#go').addEventListener('click', run);
-  };
-  const live = () => { if (location.hash === `#/upload/${id}/${n}`) draw(); };
-  // keep the photos (on the device, and in Google Drive when signed in) and open the slice right away;
-  // the reader recognises and explains the pages one by one while you read
-  async function run() {
-    job.running = true; job.error = ''; job.sel = -1; live();
-    try {
-      const sid = `${id}:${n}`, pages = [];
-      for (const f of job.files) {
-        await f.saved;
-        const ph = await db.get('photos', f.pid);
-        const o = ph && ph.ocr;
-        pages.push({ photo: f.pid, number: o ? o.number ?? null : null, paragraphs: o ? o.paragraphs : [], empty: !!(o && !o.paragraphs.length), words: (ph && ph.words) || [], tr: [] });
-      }
-      await db.put('slices', { id: sid, bookId: id, n, status: 'ready', pages, pos: 0, createdAt: Date.now() });
-      job.files.forEach((f) => URL.revokeObjectURL(f.url));
-      pending.delete(key);
-      sync.pushPhotos();
-      go(`#/read/${id}/${n}`);
-    } catch (e) { job.error = errMsg(e); job.running = false; live(); }
+    const swap = (d) => { const i = job.sel, j = i + d; if (j < 0 || j >= job.files.length) return; [job.files[i], job.files[j]] = [job.files[j], job.files[i]]; job.sel = j; draw(); saveShots(job); };
+    const on = (q, f) => { const el = $(q); if (el) el.addEventListener('click', f); };
+    on('#ml', () => swap(-1));
+    on('#mr', () => swap(1));
+    on('#again', () => { job.sel = -1; job.error = ''; save(sel); draw(); });
+    on('#rm', async () => {
+      job.files.splice(job.sel, 1); job.sel = -1;
+      if (!job.files.some((f) => f.bad)) { job.error = ''; if (!left()) pending.delete(sid); }
+      draw();
+      await saveShots(job);
+      const ph = await db.get('photos', sel.pid);
+      await db.drop('photos', sel.pid);
+      sync.deletePhoto((ph && ph.driveId) || sel.drive).catch(() => {});
+    });
+    on('#gd', async () => { $('#gd').disabled = true; try { await sync.connect(); } catch (e) { toast(e.message); } if ($('#gd')) $('#gd').disabled = false; patch(); });
+    on('#mark', async () => { await db.put('slices', { id: sid, bookId: id, n, status: 'read', skipped: true, pages: [], readAt: Date.now() }); toast(`${unit(b, n, true)} отмечен прочитанным`); go('#/book/' + id); });
+    on('#unmark', async () => { await db.remove('slices', sid, id); toast('Отметка снята'); go('#/book/' + id); });
+    on('#go', run);
+    patch();
   }
+  // open the slice: the reader recognises and explains what isn't ready yet, page by page
+  async function run() {
+    if (job.files.some((f) => f.bad)) { job.error = 'Одно из фото не сохранилось: нажми на него и повтори или убери.'; return patch(); }
+    job.running = true; job.error = ''; patch();
+    try { await saveShots(job, 'ready'); pending.delete(sid); go(`#/read/${id}/${n}`); }
+    catch (e) { job.running = false; job.error = errMsg(e); patch(); }
+  }
+  const off = sync.onPhoto((pid, state) => {
+    const f = job.files.find((x) => x.pid === pid); if (!f) return;
+    f.up = state === 'up'; if (state === 'ok') f.drive = f.drive || true;
+    patch();
+  });
+  sync.onState(patch);
+  addEventListener('hashchange', () => { off(); clearTimeout(pickT); urls.forEach((u) => URL.revokeObjectURL(u)); urls.clear(); }, { once: true });
   draw();
+  sync.pushPhotos();
+  (async () => { for (const f of job.files.filter((x) => x.saved)) { if (location.hash !== here) return; await loadThumb(f); prepare(f, job.files[0] === f); } })();
 }
 
 /* recognition of page photos: shared by the upload screen and the reader */
@@ -754,8 +921,7 @@ function ocrPhoto(photoId, title, opts = {}) {
         let res = await ocrPage(await fileToPart(ph.blob, 1400), title, { priority: true, onWait: opts.onWait });
         // nothing found is usually a failed reading (busy model, a backup AI that can't see photos): try once more, bigger
         if (!res.paragraphs.length) res = await ocrPage(await fileToPart(ph.blob, 2000), title, { priority: true, onWait: opts.onWait, retry: true });
-        const cur = (await db.get('photos', photoId)) || ph;
-        if (res.paragraphs.length) await db.put('photos', Object.assign({}, cur, { ocr: res }));
+        if (res.paragraphs.length) await db.update('photos', photoId, (cur) => cur && Object.assign({}, cur, { ocr: res }));
         resolve(res);
       } catch (e) { reject(e); } finally { ocrActive--; ocrNext(); }
     };
@@ -781,8 +947,7 @@ function wordsPhoto(photoId, title, paragraphs, opts = {}) {
     if (ph && ph.words && ph.gv === curVer) return ph.words;
     const res = await readText(paragraphs, title, { priority: !!opts.priority, onWait: opts.onWait, context: opts.context });
     const words = (res && Array.isArray(res.words) ? res.words : []).filter((x) => x && x.phrase);
-    const cur = await db.get('photos', photoId);
-    if (cur) await db.put('photos', Object.assign({}, cur, { words, gv: curVer }));
+    await db.update('photos', photoId, (cur) => cur && Object.assign({}, cur, { words, gv: curVer }));
     return words;
   })();
   wordJobs.set(photoId, p);
@@ -808,7 +973,7 @@ async function reader(id, n) {
   if (!b || !s || !s.pages || !s.pages.length) return go(b ? (b.source === 'epub' ? `#/book/${id}` : `#/upload/${id}/${n}`) : '#/');
   db.put('books', Object.assign({}, b, { lastOpenedAt: Date.now() }));
   let pos = Math.min(s.pos || 0, s.pages.length - 1);
-  let words = await db.byBook('words', id);
+  let words = await db.all('words'); // the box is shared: a word boxed in any book is underlined here too
   let sentences = [], active = null;
   const r = range(b, n);
   const seenSet = () => { const set = new Set(); words.forEach((w) => [w.word || w.phrase, w.form].forEach((x) => { const t = String(x || '').toLowerCase(); if (t && !/\s/.test(t)) set.add(t); })); return set; };
@@ -1019,7 +1184,10 @@ async function reader(id, n) {
   function syncBar() {
     const el = $('#syncbar'); if (!el || !alive) return;
     const st = sync.state;
-    if (needPull()) {
+    if (needPull() && st.status === 'syncing') {
+      pulling = true;
+      el.innerHTML = `<div class="syncbar" role="status"><span><i class="dot-spin" aria-hidden="true"></i> Загружаем из Google Drive…</span></div>`;
+    } else if (needPull()) {
       el.innerHTML = `<div class="syncbar"><span>${I.cloud}Разбор этой страницы может уже быть в Google Drive</span><span class="row" style="gap:8px"><button class="btn" id="pull">Подтянуть</button><button class="btn ghost" id="fresh">Разобрать заново</button></span></div>`;
       $('#pull').addEventListener('click', async () => {
         $('#pull').disabled = true;
@@ -1029,12 +1197,22 @@ async function reader(id, n) {
         drawPage(); markReady(); syncBar(); prefetch();
       });
       $('#fresh').addEventListener('click', () => { skipPull = true; syncBar(); markReady(); prefetch(); });
-    } else if (sync.available() && st.enabled && st.dirty && !sync.signedIn() && st.status !== 'syncing') {
+    } else if (sync.available() && st.dirty && sync.needsHelp()) {
       el.innerHTML = `<div class="syncbar warn" role="status"><span>${I.cloud}Не сохранено в Google Drive</span><button class="btn" id="push">Сохранить</button></div>`;
       $('#push').addEventListener('click', async () => { $('#push').disabled = true; try { await sync.connect(); } catch (e) { toast(e.message); } syncBar(); });
     } else el.innerHTML = '';
   }
-  sync.onState(() => { if (alive) syncBar(); });
+  // the app has just opened and is checking Drive by itself: continue as soon as the answer is here
+  let pulling = false;
+  sync.onState(async () => {
+    if (!alive) return;
+    if (pulling && sync.state.status !== 'syncing') {
+      pulling = false;
+      s = (await db.get('slices', s.id)) || s;
+      if (!alive) return;
+      drawPage(); markReady(); syncBar(); prefetch();
+    } else syncBar();
+  });
   // background: while you read, every page of this slice gets ready — words first (nearest pages first), then translations
   let pfRunning = false;
   const trErr = new Set(), fillErr = new Set();
@@ -1081,7 +1259,7 @@ async function reader(id, n) {
           continue;
         }
         if (i !== undefined) {
-          try { await glossFor(i, i === pos); glossErr.delete(i); drawDots(); } catch (e) {
+          try { await glossFor(i, i === pos); if (!hasWords(i)) { wordJobs.delete(s.pages[i].photo); throw new GeminiError('Нейросеть вернула пустой разбор.', 'empty'); } glossErr.delete(i); drawDots(); } catch (e) {
             glossErr.set(i, e); if (i === pos) markReady(); if (fatal(e)) return;
             const n2 = (tries.get('g' + i) || 0) + 1; tries.set('g' + i, n2);
             if (n2 < 3) setTimeout(() => { if (alive) { glossErr.delete(i); prefetch(); } }, 15000 * n2);
@@ -1108,7 +1286,7 @@ async function reader(id, n) {
           continue;
         }
         i = ord.find((k) => !hasTr(k) && !trErr.has(k));
-        if (i !== undefined) { try { await trFor(i); } catch (e) { trErr.add(i); if (fatal(e)) return; } continue; }
+        if (i !== undefined) { try { await trFor(i); if (!hasTr(i)) trErr.add(i); } catch (e) { trErr.add(i); if (fatal(e)) return; } continue; } // an empty answer counts as a failure, otherwise this loop never ends and freezes the screen
         break;
       }
     } finally { pfRunning = false; }
@@ -1259,7 +1437,10 @@ async function reader(id, n) {
     const multi = /\s/.test(phrase.trim()) && (['идиома', 'сленг', 'выражение'].includes(data.kind) || /глагол/.test(data.kind || ''));
     active.hits = multi ? findHits(si, ti, phrase) : [ti]; highlight(si, active.hits);
     // the box gets a word only when the reader taps «В коробку»
-    const wid = id + ':' + hashStr(boxWord(word, data)).toString(36);
+    const key = boxWord(word, data);
+    let wid = id + ':' + hashStr(key).toString(36);
+    // already boxed from another book: use that record
+    if (!(await db.get('words', wid))) { const other = words.find((w) => String(w.word || w.phrase || '').toLowerCase() === key); if (other) wid = other.id; }
     let inBox = !!(await db.get('words', wid));
 
     renderData(multi ? phrase : word, data, sentence, wid, inBox, word);
@@ -1307,7 +1488,7 @@ async function reader(id, n) {
         $('#bx').innerHTML = I.check + 'В коробке'; underline();
     };
     $('#bx').addEventListener('click', async () => {
-      if (inBox) { await db.remove('words', wid, id); words = words.filter((w) => w.id !== wid); inBox = false; toast('Убрано из коробки'); paint(null); $('#bx').innerHTML = I.plus + 'В коробку'; underline(); }
+      if (inBox) { const own = words.find((w) => w.id === wid); await db.remove('words', wid, own ? own.bookId : id); words = words.filter((w) => w.id !== wid); inBox = false; toast('Убрано из коробки'); paint(null); $('#bx').innerHTML = I.plus + 'В коробку'; underline(); }
       else await addToBox(false);
     });
     // «Прикольное»: words to share with friends; marking one also puts it in the box
@@ -1800,12 +1981,19 @@ async function review(only, kind) {
   draw();
 }
 
+const syncText = () => {
+  const s = sync.state;
+  if (s.status === 'syncing') return 'Синхронизируем…';
+  if (s.status === 'error') return `Ошибка: ${s.error}. Попробуем ещё раз сами, или нажми кнопку.`;
+  if (s.status === 'needs-tap') return 'Нужно войти в Google: нажми «Синхронизировать».';
+  return (s.auto ? 'Всё сохраняется само. ' : '') + (s.lastSync ? 'Последняя синхронизация: ' + new Date(s.lastSync).toLocaleString('ru') : '');
+};
 async function settingsScreen() {
   const key = settings.key, s = sync.state;
   const syncBlock = sync.available() ? `<section class="card stack">
       <h2>Синхронизация</h2>
       <p class="muted" style="margin:0">Войди через Google, и книги со словами будут одинаковыми на телефоне и iPad. Данные лежат в скрытой папке приложения в твоём Google Drive — у автора Read&amp;Knead их нет.</p>
-      ${s.enabled ? `<div class="small">${s.status === 'syncing' ? 'Синхронизируем…' : s.status === 'error' ? 'Ошибка: ' + esc(s.error) : s.lastSync ? 'Последняя синхронизация: ' + new Date(s.lastSync).toLocaleString('ru') : ''}</div>
+      ${s.enabled ? `<div class="small" id="syncst" role="status">${esc(syncText())}</div>
         <div class="grid2"><button class="btn" id="sn">${I.cloud}Синхронизировать</button><button class="btn ghost" id="so">Выйти</button></div>`
       : `<button class="btn block" id="si">${I.cloud}Войти через Google</button>`}
     </section>` : '';
@@ -1867,7 +2055,7 @@ async function settingsScreen() {
     try { await db.merge(JSON.parse(await f.text())); toast('Данные загружены'); } catch (err) { toast(err.message || 'Не получилось прочитать файл'); }
   });
   $('#wipe').addEventListener('click', async () => {
-    if (await confirmBox('Удалить всё?', 'Книги, страницы и коробка слов удалятся с этого устройства. Ключ нейросети останется.', 'Удалить всё')) { await db.wipe(); toast('Данные удалены'); go('#/'); }
+    if (await confirmBox('Удалить всё?', `Книги, страницы и коробка слов удалятся с этого устройства. Ключ нейросети останется.${sync.state.enabled ? ' Копия в Google Drive сохранится, а это устройство выйдет из Google.' : ''}`, 'Удалить всё')) { if (sync.state.enabled) await sync.disconnect(); await db.wipe(); toast('Данные удалены'); go('#/'); }
   });
   const bind = (id, fn) => { const el = $('#' + id); if (el) el.addEventListener('click', async () => { el.disabled = true; try { await fn(); } catch (e) { toast(e.message); } settingsScreen(); }); };
   bind('si', () => sync.connect());
@@ -1903,7 +2091,17 @@ async function render() {
 }
 addEventListener('hashchange', render);
 migrateVerbs().catch(() => {});
-sync.onState(() => { if (/^#\/(settings)?$/.test(location.hash) || location.hash === '') render(); });
+recoverPhotos().then((k) => { if (k && /^#\/book\//.test(location.hash)) render(); }).catch(() => {});
+// syncing goes on all the time: touch the screen only when there is something to show, and keep the place
+async function refresh() { if ($('.overlay')) return; const y = scrollY; await render(); scrollTo(0, y); }
+const onShelf = () => /^#?\/?$/.test(location.hash);
+let helpWas = false;
+sync.onState(() => {
+  const el = $('#syncst'); if (el) el.textContent = syncText();
+  const help = sync.needsHelp(); if (help !== helpWas) { helpWas = help; if (onShelf()) refresh(); }
+});
+sync.onData(() => { if (onShelf() || /^#\/book\//.test(location.hash)) refresh(); });
+const hello = sync.start(); if (hello) toast(hello);
 render();
 
 // real height of the bottom menu (it grows with big system text), so pages can scroll past it

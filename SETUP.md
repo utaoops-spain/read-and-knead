@@ -42,9 +42,22 @@
 7. Пока приложение в режиме **Testing**, войти могут только почты из списка **Audience → Test users** — добавь туда свою.
 8. Чтобы открыть вход для всех: **Audience → Publish app**. Для разрешения drive.appdata нужна только базовая проверка (название, логотип, ссылки на сайт и политику). Google может попросить подтвердить владение доменом — это делается через Google Search Console.
 
+## 4. Постоянный вход (всё само уходит в Google Drive)
+
+Без этого шага вход действует около часа и его надо повторять кнопкой.
+
+1. console.cloud.google.com → проект Read&Knead → **Google Auth Platform → Clients** → открой свой Web client.
+2. **Authorized redirect URIs → Add URI**: `https://read-and-knead.pages.dev/api/google/callback` → **Save**.
+3. Там же **Client secrets → Add secret**, скопируй секрет. Никому его не отправляй и не клади в репозиторий.
+4. dash.cloudflare.com → **Workers & Pages → read-and-knead → Settings → Variables and Secrets → Add**: тип **Secret**, имя `GOOGLE_CLIENT_SECRET`, значение — секрет. **Save**.
+5. **Deployments** → у последней сборки **⋯ → Retry deployment**: секрет начинает действовать с новой сборки.
+6. **Google Auth Platform → Audience → Publish app**. В режиме Testing Google сбрасывает вход каждые 7 дней.
+
+Код — `functions/api/google/[action].js`. Он ничего не хранит: долгий ключ Google лежит зашифрованным в cookie в браузере самого пользователя.
+
 ## Что где хранится
 
 - Книги, текст страниц, коробка слов — IndexedDB в браузере пользователя.
 - Ключ Gemini — localStorage браузера пользователя.
 - При входе через Google — файл `readknead-data.json` в скрытой папке приложения в Google Drive пользователя.
-- Фото страниц нигде не сохраняются.
+- Фото страниц — IndexedDB в браузере, а при входе через Google ещё и отдельные файлы в той же скрытой папке Google Drive. В обычном списке файлов Диска её не видно.

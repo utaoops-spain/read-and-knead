@@ -49,6 +49,21 @@ export const db = {
     changed(store);
     return v;
   },
+  // read-modify-write in one transaction, so parallel jobs (upload, recognition) don't overwrite each other.
+  // fn gets the current record (or undefined) and returns the new one, or nothing to leave it as is
+  async update(store, key, fn) {
+    let v;
+    await tx(store, 'readwrite', async (s) => {
+      const cur = await p(s.get(key)), next = fn(cur && !cur.deleted ? cur : undefined);
+      if (next) { v = SYNCED.includes(store) ? Object.assign({}, next, { updatedAt: Date.now() }) : next; s.put(v); }
+    });
+    if (v) changed(store);
+    return v;
+  },
+  async keys(store) { return tx(store, 'readonly', (s) => p(s.getAllKeys())); },
+  // keeps the given updatedAt: a restored record must not win over a newer one from Drive
+  async putAsIs(store, value) { await tx(store, 'readwrite', (s) => { s.put(value); }); changed(store); },
+  async drop(store, key) { await tx(store, 'readwrite', (s) => { s.delete(key); }); },
   async all(store) { return live(await tx(store, 'readonly', (s) => p(s.getAll()))); },
   async raw(store) { return tx(store, 'readonly', (s) => p(s.getAll())); },
   async byBook(store, bookId) { return live(await tx(store, 'readonly', (s) => p(s.index('bookId').getAll(bookId)))); },
@@ -85,7 +100,7 @@ export const db = {
     return any;
   },
   async wipe() {
-    for (const s of [...SYNCED, 'cache']) await tx(s, 'readwrite', (st) => { st.clear(); });
+    for (const s of [...SYNCED, 'cache', 'photos']) await tx(s, 'readwrite', (st) => { st.clear(); });
   }
 };
 
