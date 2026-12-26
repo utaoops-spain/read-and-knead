@@ -371,7 +371,16 @@ h2 { font: 400 22px/1.2 var(--display); margin: 0; }
 .rhythm .rn{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:15px}
 .rhythm .rn[hidden]{display:none}
 .rhythm .rnv{width:64px;text-align:center}
-.rhythm-link{align-self:center;display:inline-flex;align-items:center;gap:4px;background:none;border:0;color:var(--rasp-deep);font:inherit;font-size:14px;font-weight:600;padding:4px 10px;cursor:pointer}
+/* book settings: one card, split by a hairline; the current value is the loudest thing in it */
+.bookset{display:flex;background:#fff;border-radius:16px;overflow:hidden}
+.bookset button{flex:1 1 0;display:flex;align-items:center;gap:6px;min-height:64px;padding:10px 12px 10px 16px;background:none;border:0;text-align:left;font:inherit;color:inherit;cursor:pointer}
+.bookset button + button{border-left:1px solid var(--cream-2)}
+.bookset button:active{background:var(--rasp-soft)}
+.bookset button:focus-visible{outline-offset:-3px;border-radius:16px}
+.bookset small{display:block;font-size:13px;line-height:1.35;color:var(--muted)}
+.bookset b{display:block;font-size:15px;line-height:1.35;font-weight:700;color:var(--rasp-deep)}
+.bookset svg{width:16px;height:16px;flex:none;color:var(--rasp-deep)}
+@media (max-width:339px){ .bookset{flex-direction:column} .bookset button{flex:none} .bookset button + button{border-left:0;border-top:1px solid var(--cream-2)} }
 
 /* several slices due today: side by side on iPad, a swipeable row on the phone */
 .todays{display:grid;gap:12px}

@@ -602,6 +602,8 @@ async function rhythmDialog(b, done) {
   o.addEventListener('click', (e) => { if (e.target === o || e.target.closest('[data-x]')) o.remove(); });
   $('#rh-s', o).addEventListener('click', async () => { const nb = await db.put('books', Object.assign({}, (await db.get('books', b.id)) || b, { every: rh.every })); o.remove(); done(nb); });
 }
+// a book's setting: what it is, its current value, tap to change
+const setTile = (id, name, value) => `<button type="button" id="${id}" aria-haspopup="dialog"><span class="grow"><small>${name}</small><b>${value[0].toUpperCase() + value.slice(1)}</b></span>${I.next}</button>`;
 async function bookScreen(id) {
   const b = await db.get('books', id);
   if (!b) return go('#/');
@@ -639,7 +641,7 @@ async function bookScreen(id) {
       <main class="wrap stack" style="padding-top:10px;padding-bottom:40px">
         ${g.length > 1 ? `<div class="months" role="group" aria-label="Месяцы">${g.map((x, i) => `<button data-g="${i}" aria-pressed="${i === gi}">${cakeSVG({ n: x.to - x.from + 1, done: readIn(st, x) })}${esc(x.name)}</button>`).join('')}</div>` : ''}
         <div class="stats"><div><b>${pct}%</b><span>книги</span></div><a class="stat-link" href="#/words/${b.id}" aria-label="Открыть ${words.length} ${plural(words.length, 'слово', 'слова', 'слов')} этой книги в коробке"><b>${words.length}</b><span>слов в коробке</span></a><button class="stat-link" id="cal" aria-label="Календарь чтения">${everyOf(b) !== 1 && !st.done && dueDate(b, st, st.cur) > today0() ? `<b style="font-size:20px;line-height:30px">${shortDate(dueDate(b, st, st.cur))}</b><span>следующий кусочек</span>` : isAdvent(b) ? `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'день остался', 'дня осталось', 'дней осталось')}</span>` : `<b>${st.count - st.read}</b><span>${plural(st.count - st.read, 'кусочек остался', 'кусочка осталось', 'кусочков осталось')}</span>`}</button></div>
-        <div class="row" style="justify-content:center;gap:4px 18px;flex-wrap:wrap"><button class="rhythm-link" id="rhy">Читаю ${everyText(everyOf(b))} ${I.next.replace('<svg', '<svg width="14" height="14"')}</button>${b.source === 'epub' ? '' : `<button class="rhythm-link" id="howb">${isPaper(b) ? 'Читаю в книге' : 'Читаю в приложении'} ${I.next.replace('<svg', '<svg width="14" height="14"')}</button>`}</div>
+        <div class="bookset">${setTile('rhy', 'Ритм чтения', everyText(everyOf(b)))}${b.source === 'epub' ? '' : setTile('howb', 'Как читаю', isPaper(b) ? 'в книге' : 'в приложении')}</div>
         <div class="stack" style="gap:8px">${rows.map((r) => r.html).join('')}</div>
         ${!showAll && st.count > st.cur + 2 ? `<button class="btn ghost block" id="all">Показать все ${st.count} ${isAdvent(b) ? plural(st.count, 'день', 'дня', 'дней') : plural(st.count, 'кусочек', 'кусочка', 'кусочков')}</button>` : ''}
       </main></div>`;
