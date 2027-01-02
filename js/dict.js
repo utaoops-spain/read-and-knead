@@ -29,3 +29,8 @@ RAW.split(/[|\n]/).forEach((e) => { const i = e.indexOf(':'); if (i > 0) { const
 export const lookup = (w) => DICT.get(String(w || '').toLowerCase().replace(/’/g, "'")) || '';
 // for the prompt: words the AI can skip
 export const COMMON = [...DICT.keys()].filter((w) => !w.includes(' '));
+// the dictionary lists common verbs as «base form | its forms…»: form → base form
+const FORMS = new Map();
+{ let head = '', on = false; const skip = new Set('will would can could shall should may might must being known thought going like walk walked sure'.split(' '));
+  for (const [w, t] of DICT) { if (w === 'be') on = true; if (w === 'one') break; if (!on || /[' ]/.test(w) || skip.has(w)) continue; if (/(ть|ти|чь|ться)$/.test(t.split(/ \/ | \(/)[0].trim()) && !/есть$/.test(t.split(' / ')[0])) head = w; else FORMS.set(w, head); } }
+export const verbOf = (w) => FORMS.get(w) || '';

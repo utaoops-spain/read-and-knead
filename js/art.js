@@ -232,9 +232,19 @@ export function cakeSVG(opts) {
   let s = '';
   c.stand.forEach((p) => s += `<path d="${p.d}" fill="${p.fill}"/>`);
   c.crumbs.forEach((p) => s += `<circle cx="${p.x}" cy="${p.y}" r="${p.r}" fill="#6B2E22"/>`);
+  // the whole cake is eaten: a few crumbs and one cherry, the same as on the cake, are left in the middle of the plate
+  if (o.n > 0 && o.done >= o.n) {
+    [[104, 176, 2.4], [118, 205, 3.4], [186, 200, 2.6], [201, 174, 3.2], [172, 214, 2]].forEach(([x, y, r]) => s += `<circle cx="${x}" cy="${y}" r="${r}" fill="#6B2E22"/>`);
+    s += '<ellipse cx="151" cy="190.5" rx="9" ry="2.6" fill="#E58FAE"/>';
+    decoArt([{ x: 150, y: 183, r: o.R * o.dr }], 'cherry').forEach((e) => {
+      s += e.c ? `<circle cx="${e.x}" cy="${e.y}" r="${e.r}" fill="${e.fill}" opacity="${e.op}"/>` : `<path d="${e.d}" fill="${e.fill}" stroke="${e.stroke}" stroke-width="${e.sw}" stroke-linecap="round"/>`;
+    });
+  }
   c.walls.forEach((p) => s += `<path d="${p.d}" fill="${p.fill}"/>`);
   c.side.forEach((p) => s += `<path d="${p.d}" fill="${p.fill}"/>`);
-  c.top.forEach((p) => s += `<path d="${p.d}" fill="${p.fill}" stroke="#F4B6C9" stroke-width="1"/>`);
+  // a cake of one slice: its top is a full circle, which an arc can't draw
+  if (o.n === 1 && !o.done) s += `<ellipse cx="${o.cx}" cy="${o.ty}" rx="${o.R}" ry="${o.R * o.k}" fill="${c.top[0].fill}"/>`;
+  else c.top.forEach((p) => s += `<path d="${p.d}" fill="${p.fill}" stroke="#F4B6C9" stroke-width="1"/>`);
 
   const F = (v) => v.toFixed(2);
   // shell border: overlapping shells, two tones, no outlines

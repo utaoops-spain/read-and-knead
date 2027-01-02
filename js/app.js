@@ -1,6 +1,6 @@
 import { db, uid } from './db.js';
-import { lookup, DICT } from './dict.js';
-import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, notesOf, geminiOut, summarizeBook, ocrPage, shrink, thumbnail, explain, translateSentence, GeminiError } from './gemini.js';
+import { lookup, verbOf, DICT } from './dict.js';
+import { settings, PROVIDERS, aiName, activeName, pickModel, fileToPart, readPage, readText, readMissing, translatePage, setBookNotes, notesOf, geminiOut, summarizeBook, ocrPage, shrink, thumbnail, explain, translateSentence, otherMeanings, GeminiError } from './gemini.js';
 import * as sync from './sync.js';
 import { readEpub, paginate } from './epub.js';
 import { wordText, setText, wordCard, setCard, shareImage, shareText } from './share.js';
@@ -1115,7 +1115,7 @@ async function bakeStep(b, s) {
       await write(pg, (p) => {
         if ((p.tr || []).some(Boolean)) return {};
         const have = new Set((p.words || []).map((w) => w.phrase.toLowerCase())), ex = (tr.ex || []).filter((x) => !have.has(x.phrase.toLowerCase()));
-        return Object.assign({ tr: [...tr] }, tr.gl && tr.gl.length ? { gl: tr.gl } : {}, ex.length && (p.words || []).length ? { words: p.words.concat(ex) } : {});
+        return Object.assign({ tr: [...tr], tv: 2 }, tr.gl && tr.gl.length ? { gl: tr.gl } : {}, ex.length && (p.words || []).length ? { words: p.words.concat(ex) } : {});
       });
       baked(pg.photo, 'tr');
       return null;
@@ -1160,7 +1160,25 @@ async function reader(id, n) {
   let words = await db.all('words'); // the box is shared: a word boxed in any book is underlined here too
   let sentences = [], active = null;
   const r = range(b, n);
-  const seenSet = () => { const set = new Set(); words.forEach((w) => [w.word || w.phrase, w.form].forEach((x) => { const t = String(x || '').toLowerCase(); if (t && !/\s/.test(t)) set.add(t); })); return set; };
+  // boxed words of the page on screen are underlined in any form: a verb lies in the box as an base form (go), and the text has went, gone, had gone.
+  // The form is told by the page's breakdown, by the same rule that puts a word in the box; common verbs — by the built-in dictionary
+  let painted = null;
+  function paintSeen() {
+    const items = (s.pages[pos] && s.pages[pos].words) || [], keys = new Set(), one = new Set(), many = [];
+    painted = items;
+    words.forEach((w) => { const k = String(w.word || w.phrase || '').toLowerCase(), f = String(w.form || '').toLowerCase(); if (k) keys.add(k); if (f && !/\s/.test(f)) one.add(f); });
+    if (keys.size) items.forEach((it) => {
+      if (!it || !it.phrase) return;
+      const ws = wordsOf(it.phrase);
+      if (ws.length && keys.has(boxWord(it.phrase, it))) { if (ws.length === 1) one.add(ws[0]); else many.push(ws); }
+    });
+    sentences.forEach((st, si) => {
+      const toks = st.toks.map((t) => t.toLowerCase());
+      const on = new Set(toks.map((t, ti) => (keys.has(t) || one.has(t) || keys.has(verbOf(t)) ? ti : -1)));
+      many.forEach((ws) => toks.forEach((t, ti) => { if (t === ws[0]) { const hit = findHits(si, ti, ws.join(' ')); if (hit.length === ws.length) hit.forEach((h) => on.add(h)); } }));
+      toks.forEach((_, ti) => { const e = $(`#page .w[data-s="${si}"][data-t="${ti}"]`); if (e) e.classList.toggle('seen', on.has(ti)); });
+    });
+  }
 
   app.innerHTML = `<div class="reader">
     <div class="reader-main">
@@ -1229,7 +1247,7 @@ async function reader(id, n) {
   // progress dots: read / current / ahead; pages not prepared yet are faded
   function drawDots() { const el = $('#dots'); if (el) el.innerHTML = s.pages.map((_, i) => `<i class="${i < pos ? 'on' : i === pos ? 'cur' : ''}${hasWords(i) ? '' : ' wait'}"></i>`).join(''); }
   function drawPage() {
-    const page = s.pages[pos], seen = seenSet();
+    const page = s.pages[pos];
     sentences = [];
     if (photoUrl) { URL.revokeObjectURL(photoUrl); photoUrl = null; }
     if (!(page.paragraphs && page.paragraphs.length)) {
@@ -1253,7 +1271,7 @@ async function reader(id, n) {
       const si = sentences.length, toks = []; let out = '';
       sentences.push({ text: sent.trim(), toks, pi });
       for (const m of sent.matchAll(tokenRe)) {
-        if (m[1]) { const ti = toks.length; toks.push(m[1]); out += `<span class="w${seen.has(m[1].toLowerCase()) ? ' seen' : ''}" data-s="${si}" data-t="${ti}">${esc(m[1])}</span>`; }
+        if (m[1]) { const ti = toks.length; toks.push(m[1]); out += `<span class="w" data-s="${si}" data-t="${ti}">${esc(m[1])}</span>`; }
         else out += esc(m[2]);
       }
       return out;
@@ -1267,6 +1285,7 @@ async function reader(id, n) {
     });
     if (page.photo || page.photoDrive) html += `<div class="again"><button class="linkish" id="again" ${againBusy.has(pos) ? 'disabled' : ''}>${againBusy.has(pos) ? 'Распознаём заново…' : 'Текст с ошибками? Распознать страницу заново'}</button></div>`;
     $('#page').innerHTML = html;
+    paintSeen();
     const ag = $('#again'); if (ag) ag.addEventListener('click', () => readAgain(pos));
     $('#ptitle').textContent = `${unit(b, n, true)} · стр. ${pos + 1} из ${s.pages.length}`;
     drawDots();
@@ -1358,7 +1377,7 @@ async function reader(id, n) {
       }
       const fresh = (await db.get('slices', s.id)) || s;
       const pages = fresh.pages.slice();
-      pages[i] = Object.assign({}, pages[i], { fv: 4, gv: curVer, words: got.concat((pages[i].words || []).filter((w) => w && w.mine && !got.some((x) => x.phrase === w.phrase))), filled: true });
+      pages[i] = Object.assign({}, pages[i], { fv: 4, gv: curVer, words: got.filter((x) => !chosenBefore(pages[i]).some((w) => same(w, x))).concat(chosenBefore(pages[i]), (pages[i].words || []).filter((w) => w && w.mine && !w.picked && !got.some((x) => x.phrase === w.phrase))), filled: true });
       s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
       return pages[i].words;
     });
@@ -1371,8 +1390,10 @@ async function reader(id, n) {
   // paragraph translations: made quietly in the background, page by page, after the words
   const hasTr = (i) => !!(s.pages[i] && ((Array.isArray(s.pages[i].tr) && s.pages[i].tr.some(Boolean)) || s.pages[i].empty));
   const trWait = new Map();
+  // made before translations were tied to their paragraphs: some may stand in a wrong place, redo once
+  const oldTr = (i) => hasTr(i) && !s.pages[i].empty && s.pages[i].tv !== 2 && (s.pages[i].paragraphs || []).length > 1;
   function trFor(i) {
-    if (hasTr(i)) return Promise.resolve(s.pages[i].tr);
+    if (hasTr(i) && !oldTr(i)) return Promise.resolve(s.pages[i].tr);
     if (trWait.has(i)) return trWait.get(i);
     const pr = translatePage(s.pages[i].paragraphs, b.title, { context: prevText(i) }).then(async (tr) => {
       const fresh = (await db.get('slices', s.id)) || s;
@@ -1383,7 +1404,7 @@ async function reader(id, n) {
           if (add.length) { const nb = await db.put('books', Object.assign({}, bk, { gloss: (bk.gloss || []).concat(add).slice(-60) })); setBookNotes(nb); } }
       }
       const ex = (tr.ex || []).filter((x) => !(pages[i].words || []).some((w) => w && w.phrase.toLowerCase() === x.phrase.toLowerCase()));
-      pages[i] = Object.assign({}, pages[i], { tr: [...tr] }, ex.length && hasWords(i) ? { words: pages[i].words.concat(ex) } : {});
+      pages[i] = Object.assign({}, pages[i], { tr: [...tr], tv: 2 }, ex.length && hasWords(i) ? { words: pages[i].words.concat(ex) } : {});
       s = await db.put('slices', Object.assign({}, fresh, { pages, pos }));
       return tr;
     });
@@ -1508,13 +1529,14 @@ async function reader(id, n) {
           } catch (e) { fillErr.add(i); if (fatal(e)) return; }
           continue;
         }
-        i = ord.find((k) => !hasTr(k) && !trErr.has(k));
-        if (i !== undefined) { try { await trFor(i); if (!hasTr(i)) trErr.add(i); } catch (e) { trErr.add(i); if (fatal(e)) return; } continue; } // an empty answer counts as a failure, otherwise this loop never ends and freezes the screen
+        i = ord.find((k) => (!hasTr(k) || (oldTr(k) && k >= pos)) && !trErr.has(k));
+        if (i !== undefined) { try { await trFor(i); if (!hasTr(i) || oldTr(i)) trErr.add(i); } catch (e) { trErr.add(i); if (fatal(e)) return; } continue; } // an empty answer counts as a failure, otherwise this loop never ends and freezes the screen
         break;
       }
     } finally { pfRunning = false; bakeSoon(); }
   }
   function markReady() {
+    if (hasWords(pos) && sentences.length && painted !== s.pages[pos].words) paintSeen(); // the breakdown has just come
     const d = $('#gstate'); if (!d) return;
     const err = !hasWords(pos) && glossErr.has(pos) && !glossWait.has(pos);
     if (!hasWords(pos) && needPull()) { d.hidden = false; d.className = 'rstate'; d.textContent = 'разбор не загружен'; return; }
@@ -1617,7 +1639,7 @@ async function reader(id, n) {
     const ck = 'x2|' + word.toLowerCase() + '|' + sentence;
     let data = fromGloss(si, ti, opts.alone) || await db.cacheGet(ck);
     const isName = /^\p{Lu}/u.test(word) && !/^I(?:['’]\p{L}+)?$/u.test(word) && sentences[si].toks.slice(0, ti).some((x) => /\p{L}/u.test(x)); // mid-sentence capital: a name, not a dictionary word (not "I", not the first word after a quote mark)
-    if (!data && !opts.ask && !isName && lookup(word)) data = { phrase: word, kind: 'слово', lemma: '', lemma_ru: '', meaning: lookup(word), literal: '', grammar: '', register: '', parts: [], dict: true };
+    if (!data && !opts.ask && !isName && lookup(word)) data = { phrase: word, kind: verbOf(word.toLowerCase()) ? 'глагол' : 'слово', lemma: verbOf(word.toLowerCase()), lemma_ru: lookup(verbOf(word.toLowerCase())), meaning: lookup(word), literal: '', grammar: '', register: '', parts: [], dict: true };
     if (!data && glossWait.has(pos) && !hasWords(pos)) {
       const l = $('#lt'); if (l) l.textContent = 'Страница ещё разбирается, это один запрос на всю страницу…';
       try { await glossWait.get(pos); } catch {}
@@ -1670,7 +1692,8 @@ async function reader(id, n) {
           <div class="row" style="align-items:flex-start"><div class="grow"><div class="phrase" lang="en">${esc(phrase)}</div>
             ${lemma ? `<div class="lemma">${lemma}</div>` : ''}</div>
             ${canSpeak ? `<button class="icon-btn" id="sp" aria-label="Произнести" style="background:var(--rasp-soft);color:var(--rasp)">${I.speak}</button>` : ''}</div>
-          <div class="meaning"><small>${d.dict ? 'Перевод' : 'Здесь значит'}</small><div>${esc(d.meaning || '—')}</div></div>
+          <div class="meaning"><small>${d.picked ? 'Здесь значит · твой выбор' : d.dict ? 'Перевод' : 'Здесь значит'}</small><div>${esc(d.meaning || '—')}</div></div>
+          <button class="linkish other-m" id="om">${d.picked ? 'Другие значения' : 'Не подходит? Другие значения'}</button>
           ${tiles.length ? `<div class="tiles phone-only${tiles.length === 1 || (d.literal || '').length + formText.replace(/<[^>]+>/g, '').length > 70 ? ' one' : ''}">${tiles.join('')}</div>` : ''}
           ${d.similar ? `<div class="sim phone-only">Похоже: <span lang="en">${esc(d.similar)}</span></div>` : ''}
           ${d.literal ? `<div class="tip wide-only"><small>Буквально</small>${esc(d.literal)}</div>` : ''}
@@ -1691,7 +1714,6 @@ async function reader(id, n) {
     const paint = (rec) => { const on = !!(rec && rec.cool); coolBtn.setAttribute('aria-pressed', String(on)); coolBtn.setAttribute('aria-label', on ? 'Прикольное слово — отмечено' : 'Отметить как прикольное'); coolBtn.innerHTML = on ? I.cherry : I.cherryO; };
     const coach = $('#coach'); if (coach) $('#coachok').addEventListener('click', () => { markTip('cool'); coach.remove(); });
     db.get('words', wid).then(paint);
-    const underline = () => { const low = word.toLowerCase(); app.querySelectorAll('#page .w').forEach((el) => { if (el.textContent.toLowerCase() === low) el.classList.toggle('seen', inBox); }); };
     const addToBox = async (cool) => {
         const bw = boxWord(word, d), verb = bw !== word.toLowerCase();
         // verbs: the infinitive goes in the box, the form from the book is kept next to it
@@ -1699,10 +1721,10 @@ async function reader(id, n) {
         words.push(rec); inBox = true;
         if (cool) { const r2 = await db.put('words', Object.assign({}, rec, { cool: true })); words[words.length - 1] = r2; paint(r2); }
         toast(cool ? `Прикольное слово — в коробке${verb ? ': ' + bw : ''}` : verb ? `Положили в коробку: ${bw}` : 'Положили в коробку');
-        $('#bx').innerHTML = I.check + 'В коробке'; underline();
+        $('#bx').innerHTML = I.check + 'В коробке'; paintSeen();
     };
     $('#bx').addEventListener('click', async () => {
-      if (inBox) { const own = words.find((w) => w.id === wid); await db.remove('words', wid, own ? own.bookId : id); words = words.filter((w) => w.id !== wid); inBox = false; toast('Убрано из коробки'); paint(null); $('#bx').innerHTML = I.plus + 'В коробку'; underline(); }
+      if (inBox) { const own = words.find((w) => w.id === wid); await db.remove('words', wid, own ? own.bookId : id); words = words.filter((w) => w.id !== wid); inBox = false; toast('Убрано из коробки'); paint(null); $('#bx').innerHTML = I.plus + 'В коробку'; paintSeen(); }
       else await addToBox(false);
     });
     // «Прикольное»: words to share with friends; marking one also puts it in the box
@@ -1714,6 +1736,7 @@ async function reader(id, n) {
       words = words.map((w) => (w.id === wid ? r2 : w)); paint(r2);
       toast(r2.cool ? 'Отмечено как прикольное' : 'Отметка снята');
     });
+    $('#om').addEventListener('click', () => pickMeaning(phrase, d, sentence, wid, word));
     if ($('#ex')) $('#ex').addEventListener('click', () => pickPhrase(active.si, active.ti));
     // back to single words: an expression the reader joined herself is removed, the AI's one just steps aside
     if ($('#split')) $('#split').addEventListener('click', async () => {
@@ -1730,7 +1753,7 @@ async function reader(id, n) {
       box.innerHTML = '<div class="loading"><div class="spin" aria-hidden="true"></div>Переводим предложение…</div>';
       const ck = 't|' + sentence;
       const pi = active && sentences[active.si] ? sentences[active.si].pi : -1;
-      if (pi >= 0 && !hasTr(pos)) { box.innerHTML = '<div class="tip"><small>Перевод абзаца</small>переводится…</div>'; try { await trFor(pos); } catch {} }
+      if (pi >= 0 && (!hasTr(pos) || (oldTr(pos) && !trErr.has(pos)))) { box.innerHTML = '<div class="tip"><small>Перевод абзаца</small>переводится…</div>'; try { await trFor(pos); } catch {} }
       const para = pi >= 0 && s.pages[pos].tr ? s.pages[pos].tr[pi] : '';
       if (para) { box.innerHTML = `<div class="tip"><small>Перевод абзаца</small>${esc(para)}</div>`; return; }
       try {
@@ -1738,6 +1761,54 @@ async function reader(id, n) {
         if (!t) { t = await translateSentence(sentence, { priority: true }); await db.cachePut(ck, t); }
         box.innerHTML = `<div class="tip"><small>Всё предложение</small>${esc(t.translation || '')}${t.note ? `<div style="margin-top:6px" class="small">${esc(t.note)}</div>` : ''}</div>`;
       } catch (e) { box.innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; btn.disabled = false; }
+    });
+  }
+
+  // the meaning doesn't fit: other senses of the word, one or several to tick, or her own. They replace the meaning on this page and go in the box
+  const same = (a, b) => a.phrase.toLowerCase() === b.phrase.toLowerCase();
+  const chosenBefore = (page) => (page.words || []).filter((w) => w && w.picked); // a new breakdown of the page doesn't undo her choice
+  async function pickMeaning(phrase, d, sentence, wid, word) {
+    const at = active, here = () => active && at && active.si === at.si && active.ti === at.ti && !picking, page = pos;
+    const back = async () => { const rec = await db.get('words', wid); if (here()) renderData(phrase, d, sentence, wid, !!rec, word); };
+    const head = `<div class="sheet-head"><span class="label">Другие значения</span><button class="icon-btn close" id="xs" aria-label="Назад к разбору">${I.close}</button></div><div class="om-head"><span class="phrase" lang="en">${esc(d.lemma || phrase)}</span>`;
+    sheetIn.innerHTML = head + `</div><div class="loading"><div class="spin" aria-hidden="true"></div><span id="lt">Ищем другие значения…</span></div>`;
+    $('#xs').addEventListener('click', back);
+    const ck = 'om|' + String(d.lemma || phrase).toLowerCase() + '|' + sentence;
+    let list = await db.cacheGet(ck);
+    try {
+      if (!list) {
+        list = await otherMeanings({ word: phrase, lemma: d.lemma, sentence, meaning: d.meaning, book: b.title, context: pageCtx(page) }, { priority: true, onWait: (sec) => { const l = $('#lt'); if (l && here()) l.textContent = `Лимит ${aiName()}: ждём ${sec} сек…`; } });
+        if (!list.length) throw new GeminiError('Нейросеть не нашла других значений. Попробуй ещё раз.', 'empty');
+        await db.cachePut(ck, list);
+      }
+    } catch (e) {
+      if (!here()) return;
+      sheetIn.innerHTML = head + `</div><div class="err">${esc(errMsg(e))}</div><button class="btn block" id="again">Попробовать ещё раз</button>`;
+      $('#xs').addEventListener('click', back); $('#again').addEventListener('click', () => pickMeaning(phrase, d, sentence, wid, word));
+      return;
+    }
+    const old = await db.get('words', wid);
+    if (!here()) return;
+    const was = d.picked || [], items = was.filter((m) => !list.some((x) => x.m === m)).map((m) => ({ m, ex: '' })).concat(list), on = new Set(was);
+    sheetIn.innerHTML = head + `<span class="small muted">отметь одно или несколько</span></div>
+      <div class="om-list" role="group" aria-label="Значения">${items.map((x, i) => `<button type="button" class="om-item" data-i="${i}" aria-pressed="${on.has(x.m)}"><span class="ck" aria-hidden="true">${I.check}</span><span class="grow"><b>${esc(x.m)}</b>${x.ex ? `<i lang="en">${esc(x.ex)}</i>` : ''}</span></button>`).join('')}
+        <input id="omy" aria-label="Свой вариант" placeholder="Свой вариант" autocomplete="off" maxlength="80"></div>
+      <button class="btn dark block" id="oms">${old ? 'Сохранить' : I.plus + 'В коробку'}</button>`;
+    const own = () => $('#omy').value.trim(), ready = () => { $('#oms').disabled = !on.size && !own(); };
+    ready(); $('#xs').addEventListener('click', back); $('#omy').addEventListener('input', ready);
+    $$('.om-item').forEach((el) => el.addEventListener('click', () => { const m = items[+el.dataset.i].m; if (on.has(m)) on.delete(m); else on.add(m); el.setAttribute('aria-pressed', String(on.has(m))); ready(); }));
+    $('#oms').addEventListener('click', async () => {
+      const picked = items.map((x) => x.m).filter((m) => on.has(m)); if (own() && !picked.includes(own())) picked.push(own());
+      const nd = Object.assign({}, d, { phrase: d.phrase || phrase, meaning: picked.join('; '), picked, literal: '', dict: undefined });
+      $('#oms').disabled = true;
+      const fresh = (await db.get('slices', s.id)) || s, pages = fresh.pages.slice();
+      pages[page] = Object.assign({}, pages[page], { words: (pages[page].words || []).filter((w) => w && !same(w, nd)).concat([nd]) });
+      s = await db.put('slices', Object.assign({}, fresh, { pages }));
+      const bw = boxWord(word, d), verb = bw !== word.toLowerCase();
+      const rec = await db.put('words', Object.assign({ id: wid, bookId: id, sliceN: n, word: verb ? bw : word, form: verb ? (/\s/.test(bw) ? phrase : word) : '', phrase: verb ? bw : phrase, kind: d.kind || 'слово', lemma: d.lemma || '', sentence, level: 0, due: Date.now(), createdAt: Date.now() }, old || {}, { meaning: nd.meaning, formMeaning: '', data: nd }));
+      words = words.filter((w) => w.id !== wid).concat([rec]); paintSeen();
+      toast(old ? 'Значение сохранено' : 'Положили в коробку' + (verb ? ': ' + bw : ''));
+      if (here()) renderData(phrase, nd, sentence, wid, true, word);
     });
   }
 

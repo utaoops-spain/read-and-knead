@@ -477,6 +477,39 @@ ${paragraphs.join('\n\n')}
   return expand(res);
 }
 
+// the reader says the meaning doesn't fit: the senses this word has, the likeliest here first
+export async function otherMeanings({ word, lemma, sentence, meaning, book, context }, opts = {}) {
+  const res = await call([{ text: `${intro(book, opts.notes)}
+${around(context, null, [])}Читатель нажал на «${word}»${lemma && lemma.toLowerCase() !== String(word).toLowerCase() ? ` (словарная форма — «${lemma}»)` : ''} в предложении:
+«${sentence}»
+Сейчас показан перевод «${meaning}», и читателю кажется, что он не подходит.
+Дай от 3 до 6 РАЗНЫХ значений этого слова или выражения. Первым — то, которое лучше всего подходит в этом предложении, дальше остальные употребительные. Не повторяй одно и то же синонимами и не придумывай значений, которых у слова нет; если их меньше трёх, дай сколько есть. Глаголы — в инфинитиве.
+Верни JSON: {"items": [{"m": "значение по-русски, 1–4 слова", "ex": "короткий пример по-английски, где слово употреблено именно так, до 7 слов"}]}` }], Object.assign({ timeout: 60000, think: 'low' }, opts));
+  const seen = new Set();
+  return (res && Array.isArray(res.items) ? res.items : []).map((x) => ({ m: String((x && x.m) || '').trim(), ex: String((x && x.ex) || '').trim() }))
+    .filter((x) => x.m && !seen.has(x.m.toLowerCase()) && seen.add(x.m.toLowerCase())).slice(0, 6);
+}
+
+// Every translation comes with its paragraph's number and first words: one skipped or joined paragraph
+// must not move all the next ones up. What can't be placed for sure is left empty
+const plainText = (x) => (String(x || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join('');
+export function placeTranslations(paragraphs, list) {
+  const out = paragraphs.map(() => ''), items = Array.isArray(list) ? list : [], src = paragraphs.map(plainText);
+  const fits = (i, s) => i >= 0 && i < src.length && !out[i] && (src[i].startsWith(s) || (src[i] && s.startsWith(src[i])));
+  items.forEach((x, k) => {
+    if (!x || typeof x !== 'object') { if (items.length === src.length) out[k] = String(x || ''); return; }
+    const t = String(x.t || '').trim(), s = plainText(x.s), n = (+x.n || 0) - 1; if (!t) return;
+    let i = -1;
+    if (!s) i = n >= 0 && n < src.length && !out[n] && (!src[n] || items.length === src.length) ? n : -1;
+    else if (fits(n, s)) i = n;
+    else src.forEach((_, j) => { if (fits(j, s) && (i < 0 || Math.abs(j - n) < Math.abs(i - n))) i = j; }); // the nearest paragraph that begins so
+    if (i >= 0) out[i] = t;
+  });
+  // two paragraphs joined in one answer: the next one is empty and this one is too long — neither is right
+  for (let i = 0; i < out.length - 1; i++) if (out[i] && !out[i + 1] && src[i + 1] && out[i].length > paragraphs[i].length * 1.9 + 25) out[i] = '';
+  return out;
+}
+
 // paragraph translations, made in the background after the words
 export async function translatePage(paragraphs, book, opts = {}) {
   const res = await call([{ text: `${intro(book, opts.notes)}
@@ -487,9 +520,14 @@ ${paragraphs.map((p, i) => `[${i + 1}] ${p}`).join('\n\n')}
 
 Ещё в "ex" выпиши фразовые глаголы и устойчивые выражения и идиомы из текста, смысл которых не складывается из слов (gave up, pulling my leg, kicked the bucket, slept in), — если есть.
 Ещё в "gl" выпиши новые для списка «О книге» имена, прозвища, места и особые термины этой книги, которые будут встречаться дальше — каждый одной короткой строкой «как в тексте по-английски — что это в книге». Только если есть.
-Верни JSON: {"gl": ["...", ...], "tr": ["перевод абзаца 1", ...], "ex": [{"p": "слова выражения подряд, точно как в тексте", "l": "словарная форма выражения", "lr": "обычный перевод", "m": "смысл здесь", "lit": "буквально"}]} — "tr" ровно ${paragraphs.length} строк по порядку.` }], Object.assign({ timeout: 120000, think: 'minimal' }, opts));
-  const t = res && Array.isArray(res.tr) ? res.tr : [];
-  const tr = paragraphs.map((_, i) => String(t[i] || ''));
+Верни JSON: {"gl": ["...", ...], "tr": [{"n": номер абзаца из квадратных скобок, "s": "первые 3–4 слова этого абзаца точно как в тексте", "t": "перевод только этого абзаца"}, ...], "ex": [{"p": "слова выражения подряд, точно как в тексте", "l": "словарная форма выражения", "lr": "обычный перевод", "m": "смысл здесь", "lit": "буквально"}]} — в "tr" каждый абзац отдельно, ровно ${paragraphs.length}: не соединяй соседние, не дели и не пропускай даже самые короткие.` }], Object.assign({ timeout: 120000, think: 'minimal' }, opts));
+  const tr = placeTranslations(paragraphs, res && res.tr);
+  // skipped or joined paragraphs: ask once more only for them
+  const miss = tr.map((x, i) => (x ? -1 : i)).filter((i) => i >= 0 && /\p{L}/u.test(paragraphs[i]));
+  if (miss.length && miss.length < paragraphs.length && !opts.again) {
+    const more = await translatePage(miss.map((i) => paragraphs[i]), book, Object.assign({}, opts, { again: true })).catch(() => []);
+    miss.forEach((i, k) => { tr[i] = more[k] || ''; });
+  }
   tr.gl = (res && Array.isArray(res.gl) ? res.gl : []).map(String).filter((x) => x.length > 3 && x.length < 140);
   tr.ex = (res && Array.isArray(res.ex) ? res.ex : []).filter((x) => x && x.p && /\s/.test(String(x.p).trim()) && (x.m || x.lr))
     .map((x) => ({ phrase: String(x.p).trim(), kind: 'идиома', lemma: x.l || '', lemma_ru: x.lr || '', meaning: x.m || x.lr || '', literal: x.lit || '', grammar: '', register: '', parts: [] }));

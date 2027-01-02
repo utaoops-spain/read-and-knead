@@ -124,13 +124,23 @@
   function note() { var e = get('note'); if (e) e.innerHTML = saveErr ? '<p class="small"><b>Не сохранено в Google Drive.</b> ' + esc(saveErr) + ' Попробуем ещё раз сами.</p>' : ''; }
 
   /* the built-in dictionary of common words is shared with the full app */
-  var dict = null;
+  var dict = null, verbs = {}; // verbs: a form of a common verb -> its dictionary form, the same rule as in js/dict.js
+  var repaint = null; // the open page underlines its words again when the dictionary has come
   function loadDict() {
     xhr('GET', '/js/dict.js', {}, null, function (st, text) {
-      var m = st === 200 && /RAW = `([^`]*)`/.exec(text), rows, i, k, w;
+      var m = st === 200 && /RAW = `([^`]*)`/.exec(text), rows, i, k, w, t, verb = '', inVerbs = false, skip = 'will would can could shall should may might must being known thought going like walk walked sure'.split(' ');
       if (!m) return;
       dict = {}; rows = m[1].split(/[|\n]/);
-      for (i = 0; i < rows.length; i++) { k = rows[i].indexOf(':'); if (k > 0) { w = rows[i].slice(0, k).replace(/^\s+|\s+$/g, '').toLowerCase(); if (w && !dict.hasOwnProperty(w)) dict[w] = rows[i].slice(k + 1).replace(/^\s+|\s+$/g, ''); } }
+      for (i = 0; i < rows.length; i++) {
+        k = rows[i].indexOf(':'); if (k <= 0) continue;
+        w = rows[i].slice(0, k).replace(/^\s+|\s+$/g, '').toLowerCase(); t = rows[i].slice(k + 1).replace(/^\s+|\s+$/g, '');
+        if (!w || dict.hasOwnProperty(w)) continue;
+        dict[w] = t;
+        if (w === 'be') inVerbs = true; if (w === 'one') inVerbs = false;
+        if (!inVerbs || /[' ]/.test(w) || has(skip, w)) continue;
+        if (/(ть|ти|чь|ться)$/.test(t.split(/ \/ | \(/)[0].replace(/\s+$/, '')) && !/есть$/.test(t.split(' / ')[0])) verb = w; else verbs['_' + w] = verb;
+      }
+      if (repaint) repaint();
     });
   }
 
@@ -284,13 +294,36 @@
       '<div class="rd-box" id="box"><div id="pg" lang="en"></div></div>' +
       '<div class="rd-bot" id="bot"><table class="row"><tr><td width="50%"><button class="btn" id="prev">Назад</button></td><td width="50%"><button class="btn main" id="next">Дальше</button></td></tr></table></div>');
     function page() { return rec('slices', sid).pages[pos] || {}; }
-    function boxed() {
-      var set = {}, w = all('words'), k, x, j;
-      for (k = 0; k < w.length; k++) { x = [w[k].word || w[k].phrase, w[k].form]; for (j = 0; j < 2; j++) if (x[j] && !/\s/.test(x[j])) set['_' + String(x[j]).toLowerCase()] = 1; }
-      return set;
+    // boxed words of the page are underlined in any form: the box keeps a verb in its dictionary form.
+    // The form is told by the page's breakdown, by the same rule that puts a word in the box: see paintSeen() in js/app.js
+    function paintSeen() {
+      var keys = {}, one = {}, many = [], w = all('words'), items = page().words || [], k, x, ws, si, ti, t, toks, on, hit, e, seen, any = false;
+      for (k = 0; k < w.length; k++) {
+        x = String(w[k].word || w[k].phrase || '').toLowerCase(); if (x) { keys['_' + x] = 1; any = true; }
+        x = String(w[k].form || '').toLowerCase(); if (x && !/\s/.test(x)) one['_' + x] = 1;
+      }
+      for (k = 0; any && k < items.length; k++) {
+        if (!items[k] || !items[k].phrase) continue;
+        ws = wordsOf(items[k].phrase);
+        if (ws.length && keys['_' + boxWord(items[k].phrase, items[k])]) { if (ws.length === 1) one['_' + ws[0]] = 1; else many.push(ws); }
+      }
+      for (si = 0; si < sents.length; si++) {
+        toks = sents[si].toks; on = {};
+        for (ti = 0; ti < toks.length; ti++) {
+          t = '_' + toks[ti].toLowerCase();
+          if (keys[t] || one[t] || (verbs[t] && keys['_' + verbs[t]])) on[ti] = 1;
+          for (k = 0; k < many.length; k++) if ('_' + many[k][0] === t) { hit = findHits(si, ti, many[k].join(' ')); if (hit.length === many[k].length) for (x = 0; x < hit.length; x++) on[hit[x]] = 1; }
+        }
+        for (ti = 0; ti < toks.length; ti++) {
+          e = get('w' + si + '_' + ti); if (!e) continue;
+          seen = / seen/.test(e.className);
+          if (on[ti] && !seen) e.className += ' seen'; else if (!on[ti] && seen) e.className = e.className.replace(' seen', '');
+        }
+      }
     }
+    repaint = function () { if (get('pg') && sents.length) paintSeen(); };
     function draw(atEnd) {
-      var p = page(), pp = p.paragraphs || [], h = '', seen = boxed(), a, c, list, re, m, last, toks, si;
+      var p = page(), pp = p.paragraphs || [], h = '', a, c, list, re, m, last, toks, si;
       closeCard(); sents = [];
       if (!pp.length) h = '<p class="first">' + (p.empty ? 'На этой странице нет текста.' : 'Эта страница ещё готовится. Открой Read&amp;Knead на телефоне или iPad.') + '</p>';
       for (a = 0; a < pp.length; a++) {
@@ -301,14 +334,14 @@
           si = sents.length; toks = []; sents.push({ text: list[c].replace(/^\s+|\s+$/g, ''), toks: toks, pi: a });
           re = new RegExp(WORD, 'g'); last = 0;
           while ((m = re.exec(list[c]))) {
-            h += esc(list[c].slice(last, m.index)) + '<span id="w' + si + '_' + toks.length + '" class="w' + (seen['_' + m[0].toLowerCase()] ? ' seen' : '') + '">' + esc(m[0]) + '</span>';
+            h += esc(list[c].slice(last, m.index)) + '<span id="w' + si + '_' + toks.length + '" class="w">' + esc(m[0]) + '</span>';
             last = m.index + m[0].length; toks.push(m[0]);
           }
           h += esc(list[c].slice(last));
         }
         h += '</p>';
       }
-      get('pg').innerHTML = h;
+      get('pg').innerHTML = h; paintSeen();
       scr = 0; layout(); if (atEnd) { scr = scrN - 1; flip(); }
     }
     // the box is a whole number of lines high, so no line is ever cut in half
@@ -376,7 +409,7 @@
       if (ti > 0 && /^[A-Z\u00c0-\u00d6\u00d8-\u00de]/.test(sents[si].toks[ti]) && !/^I(['\u2019]|$)/.test(sents[si].toks[ti])) return null;
       t = t.replace(/\u2019/g, "'"); w = t.replace(/'(s|ll|re|ve|d|m)$/, '');
       if (dict && !dict.hasOwnProperty(t)) t = w;
-      return dict && dict.hasOwnProperty(t) ? { phrase: sents[si].toks[ti], kind: 'слово', lemma: '', lemma_ru: '', meaning: dict[t], literal: '', grammar: '', register: '', parts: [], dict: true } : null;
+      return dict && dict.hasOwnProperty(t) ? { phrase: sents[si].toks[ti], kind: verbs['_' + t] ? 'глагол' : 'слово', lemma: verbs['_' + t] || '', lemma_ru: verbs['_' + t] ? dict[verbs['_' + t]] : '', meaning: dict[t], literal: '', grammar: '', register: '', parts: [], dict: true } : null;
     }
     // what goes in the box: same rule as boxWord() in js/app.js
     function boxWord(word, d) {
@@ -410,12 +443,11 @@
       on('cl', function () { closeCard(); mark([]); });
       on('tr', function () { get('para').innerHTML = '<p>' + esc(tr) + '</p>'; get('tr').className = 'btn off'; });
       on('bx', function () {
-        var old = rec('words', wid), verb = key !== word.toLowerCase(), now = new Date().getTime(), low = word.toLowerCase(), spans, q, ph = multi ? d.phrase : word;
+        var old = rec('words', wid), verb = key !== word.toLowerCase(), now = new Date().getTime(), ph = multi ? d.phrase : word;
         if (old) change({ s: 'words', id: wid, del: true, bookId: old.bookId }, true);
         else change({ s: 'words', id: wid, full: { id: wid, bookId: id, sliceN: n, word: verb ? key : word, form: verb ? (/\s/.test(key) ? ph : word) : '', formMeaning: verb ? d.meaning || '' : '', phrase: verb ? key : ph, kind: d.kind || 'слово', lemma: d.lemma || '', meaning: verb ? d.lemma_ru || d.meaning || '' : d.meaning || '', sentence: sentence, data: d, level: 0, due: now, createdAt: now } }, true);
         get('bx').innerHTML = old ? 'В коробку' : 'Убрать из коробки';
-        spans = get('pg').getElementsByTagName('span');
-        for (q = 0; q < spans.length; q++) if ((spans[q].textContent || '').toLowerCase() === low) spans[q].className = spans[q].className.replace(' seen', '') + (old ? '' : ' seen');
+        paintSeen();
       });
     }
     app.onclick = null;
