@@ -2275,6 +2275,19 @@ const syncText = () => {
   if (s.status === 'needs-tap') return 'Нужно войти в Google: нажми «Синхронизировать».';
   return (s.auto ? 'Всё сохраняется само. ' : '') + (s.lastSync ? 'Последняя синхронизация: ' + new Date(s.lastSync).toLocaleString('ru') : '');
 };
+// the file with everything: besides the records, the texts of EPUB books and the photos of pages that aren't recognised yet
+// (the other photos stay out: they are big, and their text is already in the records)
+async function exportFile() {
+  const out = await db.snapshot(); out.texts = {}; out.photos = {};
+  for (const b of out.books) if (b && !b.deleted && b.source === 'epub') { const t = await epubText(b).catch(() => null); if (t && t.pages) out.texts[b.id] = t.pages; }
+  for (const p of out.slices.filter((s) => s && !s.deleted).flatMap((s) => s.pages || [])) {
+    const key = p && (p.photo || (p.photoDrive && 'd:' + p.photoDrive));
+    if (!key || p.empty || (p.paragraphs || []).length) continue;
+    const ph = await db.get('photos', key), blob = (ph && ph.blob) || (p.photoDrive ? await sync.downloadPhoto(p.photoDrive).catch(() => null) : null);
+    if (blob) out.photos[key] = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.onerror = () => r(''); fr.readAsDataURL(blob); });
+  }
+  return new Blob([JSON.stringify(out)], { type: 'application/json' });
+}
 async function settingsScreen() {
   const key = settings.key, s = sync.state;
   const syncBlock = sync.available() ? `<section class="card stack">
@@ -2333,13 +2346,16 @@ async function settingsScreen() {
   $('#myname').addEventListener('change', (e) => { const v = e.target.value.trim(); localStorage.setItem('readknead.name', v); localStorage.setItem('readknead.nameSet', '1'); toast(v ? 'Привет, ' + v + '!' : 'Имя убрано'); });
   $('#rm').addEventListener('click', async () => { try { settings.model = await pickModel(settings.key); toast('Модель: ' + settings.model.replace('models/', '')); settingsScreen(); } catch (e) { toast(errMsg(e)); } });
   $('#ex').addEventListener('click', async () => {
-    const blob = new Blob([JSON.stringify(await db.snapshot())], { type: 'application/json' });
+    const bt = $('#ex'); bt.disabled = true;
+    let blob; try { blob = await exportFile(); } finally { bt.disabled = false; }
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `readknead-${new Date().toISOString().slice(0, 10)}.json`; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   });
   $('#im').addEventListener('change', async (e) => {
     const f = e.target.files[0]; if (!f) return;
+    
     try { await db.merge(JSON.parse(await f.text())); toast('Данные загружены'); } catch (err) { toast(err.message || 'Не получилось прочитать файл'); }
+    e.target.value = ''; // the same file may be chosen again
   });
   $('#wipe').addEventListener('click', async () => {
     if (await confirmBox('Удалить всё?', `Книги, страницы и коробка слов удалятся с этого устройства. Ключ нейросети останется.${sync.state.enabled ? ' Копия в Google Drive сохранится, а это устройство выйдет из Google.' : ''}`, 'Удалить всё')) { if (sync.state.enabled) await sync.disconnect(); await db.wipe(); toast('Данные удалены'); go('#/'); }
