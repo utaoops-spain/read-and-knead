@@ -493,7 +493,8 @@ async function newBook() {
     }
     const pages = val('p'), start = val('s') || 1;
     let pp = val('pp');
-    if (pages > 0 && start <= pages && !(pp > 0)) { pp = Math.min(10, pages - start + 1); $('#pp').value = pp; }
+    // a suggestion, but not while the reader is typing her own number: the field must let itself be emptied
+    if (pages > 0 && start <= pages && !(pp > 0) && document.activeElement !== $('#pp')) { pp = Math.min(10, pages - start + 1); $('#pp').value = pp; }
     if (pages > 0 && pp > 0 && start <= pages && document.activeElement !== $('#fin')) {
       const cnt = Math.ceil((pages - start + 1) / pp), end = addEvery(new Date(), rh.every, cnt - 1);
       $('#fin').value = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`;
@@ -511,6 +512,7 @@ async function newBook() {
     $('#pm').innerHTML = g.length > 1 ? `<div class="small" style="color:var(--on-rasp);margin-bottom:8px">Кусочков много — торт делится на месяцы:</div><div class="months">${g.map((x) => `<div style="flex:none;width:84px;text-align:center"><div style="background:var(--rasp-deep);border-radius:12px;padding:2px">${cakeSVG({ n: x.to - x.from + 1, done: 0 })}</div><div class="small" style="font-weight:700">${esc(x.name)}</div><div class="small" style="color:var(--on-rasp)">${x.to - x.from + 1} шт.</div></div>`).join('')}</div>` : '';
   };
   ['p', 'd', 's', 'sd', 'pp'].forEach((id) => $('#' + id).addEventListener('input', preview));
+  $('#pp').addEventListener('blur', () => setTimeout(() => { if ($('#pp')) preview(); }));
   const rh = rhythmBind($('#nf'), 1, preview);
   // a finish date sets the pages per sitting
   $('#fin').addEventListener('change', () => {
